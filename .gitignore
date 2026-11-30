@@ -14,3 +14,6 @@ target/
 
 # Virtual environments
 .venv
+
+# Mac files
+.DS_Store
