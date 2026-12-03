@@ -5,6 +5,8 @@ build/
 dist/
 wheels/
 *.egg-info
+.ruff_cache/
+.pytest_cache/
 
 # Rust generated files
 target/
@@ -17,3 +19,9 @@ target/
 
 # Mac files
 .DS_Store
+
+# Local configs
+.zed/
+
+# Documentation build output
+site/

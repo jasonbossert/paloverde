@@ -1,0 +1,29 @@
+[project]
+site_name = "paloverde"
+site_description = "A JIT-compiling geospatial processing engine."
+site_url = "https://jasonbossert.github.io/paloverde/"
+repo_url = "https://github.com/jasonbossert/paloverde"
+repo_name = "jasonbossert/paloverde"
+
+nav = [
+    { "Home" = "index.md" },
+    { "Architecture" = "architecture.md" },
+    { "Reference" = [
+        { "Python API" = "reference/python.md" },
+        { "Rust API" = "reference/rust.md" },
+    ]},
+    { "Contributing" = "contributing.md" },
+]
+
+[project.plugins.mkdocstrings.handlers.python]
+paths = ["python/src"]
+inventories = [
+    "https://docs.python.org/3/objects.inv",
+    "https://numpy.org/doc/stable/objects.inv",
+]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+show_source = false
+show_root_heading = true
+members_order = "source"
+docstring_style = "google"

@@ -1,14 +1,10 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! JIT-compiling geospatial processing engine.
+//!
+//! This is the primary Rust entry point for `paloverde`, re-exporting the core
+//! compiler and execution pipeline from `paloverde-core`.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub use paloverde_core::{bind, compile, error, execute, ir, lower, optimize, raster};
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/reference/rust.md")]
+mod docs_rust_reference {}

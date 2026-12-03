@@ -1,0 +1,6 @@
+shared-version = true
+consolidate-commits = true
+tag-prefix = ""
+tag-name = "v{{version}}"
+publish = false
+pre-release-hook = ["sh", "-c", "uv lock && just all"]
