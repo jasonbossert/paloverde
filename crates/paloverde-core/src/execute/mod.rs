@@ -2,6 +2,8 @@
 //! (`eval_reference`, the ground-truth oracle for testing optimization and JIT parity).
 
 mod compiled;
+#[cfg(test)]
+mod parity_tests;
 mod reference;
 
 use std::collections::HashMap;
