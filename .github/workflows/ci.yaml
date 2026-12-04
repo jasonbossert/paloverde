@@ -79,6 +79,7 @@ jobs:
         run: |
           PYTHONHOME=$(uv run --no-sync python -c "import sys; print(sys.base_prefix)")
           export PYTHONHOME
+          export LD_LIBRARY_PATH="${PYTHONHOME}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           uv run --no-sync cargo run --bin stub_gen --all-features
           git diff --exit-code -- python/src/paloverde/_paloverde/
 
