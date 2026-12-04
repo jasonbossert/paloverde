@@ -2,9 +2,51 @@
 # ruff: noqa: E501, F401, F403, F405
 
 import builtins
+import enum
+import numpy
+import numpy.typing
+import typing
 __all__ = [
-    "add",
+    "CompiledPlan",
+    "Expr",
+    "MathMode",
+    "compile",
+    "lit",
+    "raster",
+    "var",
 ]
 
-def add(left: builtins.int, right: builtins.int) -> builtins.int: ...
+@typing.final
+class CompiledPlan:
+    r"""
+    Thread-safe compiled native plan; releases the GIL in `run()`.
+    """
+    def run(self, rasters: typing.Mapping[builtins.str, numpy.typing.NDArray[numpy.float32]], masks: dict[str, numpy.typing.NDArray[numpy.bool_]] | None = None, scalars: typing.Optional[typing.Mapping[builtins.str, builtins.float]] = None) -> tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.bool_] | None]:
+        r"""
+        Executes the compiled plan against C-contiguous float32 NumPy arrays
+        (zero-copy borrowed inside `py.detach`) and optional boolean validity masks.
+        """
+
+@typing.final
+class Expr:
+    r"""
+    Lazy expression DAG handle (`unsendable` because `Expr` wraps `Rc<ExprKind>`).
+    """
+    def __add__(self, rhs: typing.Any) -> Expr: ...
+    def __radd__(self, lhs: typing.Any) -> Expr: ...
+    def __mul__(self, rhs: typing.Any) -> Expr: ...
+    def __rmul__(self, lhs: typing.Any) -> Expr: ...
+
+@typing.final
+class MathMode(enum.Enum):
+    Strict = ...
+    Fast = ...
+
+def compile(expr: Expr, rasters: typing.Mapping[builtins.str, tuple[builtins.int, builtins.int]], scalars: typing.Optional[typing.Sequence[builtins.str]] = None, math_mode: MathMode = MathMode.Strict) -> CompiledPlan: ...
+
+def lit(value: builtins.float) -> Expr: ...
+
+def raster(name: builtins.str) -> Expr: ...
+
+def var(name: builtins.str) -> Expr: ...
 

@@ -1,13 +1,20 @@
 [package]
 name = "paloverde-gpu"
 description = "GPU compilation library for paloverde"
-readme = "../../README.md"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
 paloverde-core = { workspace = true }
+
+[lints]
+workspace = true

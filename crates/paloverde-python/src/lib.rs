@@ -1,15 +1,289 @@
+//! PyO3 + NumPy bindings for `paloverde`.
+//! Drives `bind -> optimize -> lower -> compile` in `py::compile`, and borrows NumPy buffers zero-copy in `CompiledPlan::run`.
+
+use std::collections::HashMap;
+
+use numpy::{Element, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
+use paloverde::bind::bind;
+use paloverde::compile::{CompiledPlan, CraneliftBackend, JitBackend};
+use paloverde::error::PaloverdeError;
+use paloverde::execute::execute_compiled;
+use paloverde::ir::ast::{Expr, lit as rs_lit, raster as rs_raster, var as rs_var};
+use paloverde::ir::semantic::{
+    DataType, GridSpec, Layout, MathMode, MetadataBinding, ScalarMetadata,
+};
+use paloverde::lower::lower;
+use paloverde::optimize::{OptBudget, optimize};
+use paloverde::raster::{RasterBuffer, RasterView, RuntimeValue};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3_stub_gen::{define_stub_info_gatherer, derive::gen_stub_pyfunction};
+use pyo3_stub_gen::define_stub_info_gatherer;
+use pyo3_stub_gen::derive::{
+    gen_stub_pyclass, gen_stub_pyclass_enum, gen_stub_pyfunction, gen_stub_pymethods,
+};
+
+fn to_py_err(err: PaloverdeError) -> PyErr {
+    PyValueError::new_err(err.to_string())
+}
+
+fn extract_expr_or_lit(obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    if let Ok(e) = obj.extract::<PyRef<'_, PyExpr>>() {
+        return Ok(e.inner.clone());
+    }
+    if let Ok(v) = obj.extract::<f32>() {
+        return Ok(rs_lit(v));
+    }
+    Err(PyValueError::new_err("expected Expr or float operand"))
+}
+
+fn require_c_contiguous<'py, T: Element>(
+    arr: &'py PyReadonlyArray2<'py, T>,
+    kind: &str,
+    name: &str,
+) -> PyResult<&'py [T]> {
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "{kind} `{name}` must be C-contiguous"
+        )));
+    }
+    arr.as_slice()
+        .map_err(|_| PyValueError::new_err(format!("{kind} `{name}` must be C-contiguous")))
+}
+
+fn borrow_numpy_views<'py>(
+    rasters: &'py HashMap<String, PyReadonlyArray2<'py, f32>>,
+    masks: &'py HashMap<String, PyReadonlyArray2<'py, bool>>,
+) -> PyResult<HashMap<String, RasterView<'py>>> {
+    let mut views = HashMap::with_capacity(rasters.len());
+    for (name, arr) in rasters {
+        let shape = arr.shape();
+        let grid = GridSpec::new(Layout::RowMajor, DataType::F32, (shape[0], shape[1]));
+        let values = require_c_contiguous(arr, "raster", name)?;
+
+        let valid = if let Some(mask_arr) = masks.get(name) {
+            if mask_arr.shape() != shape {
+                return Err(PyValueError::new_err(format!(
+                    "mask shape {:?} does not match raster `{name}` shape {:?}",
+                    mask_arr.shape(),
+                    shape
+                )));
+            }
+            let bools = require_c_contiguous(mask_arr, "mask", name)?;
+            // SAFETY: `bool` in Rust/NumPy is 1 byte (`0` or `1`).
+            Some(unsafe { std::slice::from_raw_parts(bools.as_ptr().cast::<u8>(), bools.len()) })
+        } else {
+            None
+        };
+
+        views.insert(name.clone(), RasterView { grid, values, valid });
+    }
+    Ok(views)
+}
+
+fn raster_buffer_to_numpy(
+    py: Python<'_>,
+    buf: RasterBuffer,
+) -> PyResult<(Py<PyArray2<f32>>, Option<Py<PyArray2<bool>>>)> {
+    let (rows, cols) = buf.grid.shape;
+    let out_arr = PyArray2::<f32>::zeros(py, [rows, cols], false);
+    // SAFETY: `out_arr` was just allocated with shape `[rows, cols]` in C-order
+    // and is uniquely owned here with the GIL held, so no other references exist.
+    unsafe {
+        out_arr
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .copy_from_slice(&buf.values);
+    }
+
+    let out_mask = match buf.valid {
+        Some(valid_bytes) => {
+            let mask_arr = PyArray2::<bool>::zeros(py, [rows, cols], false);
+            // SAFETY: `mask_arr` was just allocated with shape `[rows, cols]` in C-order
+            // and is uniquely owned here with the GIL held, so no other references exist.
+            let dst = unsafe {
+                mask_arr
+                    .as_slice_mut()
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+            };
+            for (d, s) in dst.iter_mut().zip(valid_bytes.iter()) {
+                *d = *s != 0;
+            }
+            Some(mask_arr.unbind())
+        }
+        None => None,
+    };
+
+    Ok((out_arr.unbind(), out_mask))
+}
+
+/// Lazy expression DAG handle (`unsendable` because `Expr` wraps `Rc<ExprKind>`).
+#[gen_stub_pyclass]
+#[pyclass(name = "Expr", module = "paloverde._paloverde", unsendable, from_py_object)]
+#[derive(Clone)]
+pub struct PyExpr {
+    inner: Expr,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl PyExpr {
+    fn __add__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        Ok(PyExpr {
+            inner: self.inner.clone() + extract_expr_or_lit(rhs)?,
+        })
+    }
+
+    fn __radd__(&self, lhs: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        Ok(PyExpr {
+            inner: extract_expr_or_lit(lhs)? + self.inner.clone(),
+        })
+    }
+
+    fn __mul__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        Ok(PyExpr {
+            inner: self.inner.clone() * extract_expr_or_lit(rhs)?,
+        })
+    }
+
+    fn __rmul__(&self, lhs: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        Ok(PyExpr {
+            inner: extract_expr_or_lit(lhs)? * self.inner.clone(),
+        })
+    }
+}
+
+#[gen_stub_pyclass_enum]
+#[pyclass(name = "MathMode", module = "paloverde._paloverde", eq, eq_int, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PyMathMode {
+    Strict,
+    Fast,
+}
+
+impl From<PyMathMode> for MathMode {
+    fn from(mode: PyMathMode) -> Self {
+        match mode {
+            PyMathMode::Strict => MathMode::Strict,
+            PyMathMode::Fast => MathMode::Fast,
+        }
+    }
+}
+
+/// Thread-safe compiled native plan; releases the GIL in `run()`.
+#[gen_stub_pyclass]
+#[pyclass(name = "CompiledPlan", module = "paloverde._paloverde")]
+pub struct PyCompiledPlan {
+    inner: CompiledPlan,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl PyCompiledPlan {
+    /// Executes the compiled plan against C-contiguous float32 NumPy arrays
+    /// (zero-copy borrowed inside `py.detach`) and optional boolean validity masks.
+    #[pyo3(signature = (rasters, masks=None, scalars=None))]
+    #[gen_stub(override_return_type(
+        type_repr = "tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.bool_] | None]",
+        imports = ("numpy", "numpy.typing")
+    ))]
+    fn run<'py>(
+        &self,
+        py: Python<'py>,
+        rasters: HashMap<String, PyReadonlyArray2<'py, f32>>,
+        #[gen_stub(override_type(
+            type_repr = "dict[str, numpy.typing.NDArray[numpy.bool_]] | None",
+            imports = ("numpy", "numpy.typing")
+        ))]
+        masks: Option<HashMap<String, PyReadonlyArray2<'py, bool>>>,
+        scalars: Option<HashMap<String, f32>>,
+    ) -> PyResult<(Py<PyArray2<f32>>, Option<Py<PyArray2<bool>>>)> {
+        let masks = masks.unwrap_or_default();
+        let scalars = scalars.unwrap_or_default();
+
+        let views = borrow_numpy_views(&rasters, &masks)?;
+        let mut rt_inputs: HashMap<String, RuntimeValue<'_>> =
+            HashMap::with_capacity(views.len() + scalars.len());
+        for (name, view) in &views {
+            rt_inputs.insert(name.clone(), RuntimeValue::RasterView(*view));
+        }
+        for (name, val) in &scalars {
+            rt_inputs.insert(name.clone(), RuntimeValue::ScalarF32(*val));
+        }
+
+        let eval_res = py
+            .detach(|| execute_compiled(&self.inner, &rt_inputs))
+            .map_err(to_py_err)?;
+
+        let out_buf = eval_res.into_raster().map_err(to_py_err)?;
+        raster_buffer_to_numpy(py, out_buf)
+    }
+}
 
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+pub fn var(name: String) -> PyExpr {
+    PyExpr {
+        inner: rs_var(name),
+    }
+}
+
+#[gen_stub_pyfunction]
+#[pyfunction]
+pub fn raster(name: String) -> PyExpr {
+    PyExpr {
+        inner: rs_raster(name),
+    }
+}
+
+#[gen_stub_pyfunction]
+#[pyfunction]
+pub fn lit(value: f32) -> PyExpr {
+    PyExpr {
+        inner: rs_lit(value),
+    }
+}
+
+#[gen_stub_pyfunction]
+#[pyfunction]
+#[pyo3(signature = (expr, rasters, scalars=None, math_mode=PyMathMode::Strict))]
+pub fn compile(
+    expr: &PyExpr,
+    rasters: HashMap<String, (usize, usize)>,
+    scalars: Option<Vec<String>>,
+    math_mode: PyMathMode,
+) -> PyResult<PyCompiledPlan> {
+    let mut bindings = HashMap::new();
+    for (name, shape) in rasters {
+        bindings.insert(
+            name,
+            MetadataBinding::Grid(GridSpec::new(Layout::RowMajor, DataType::F32, shape)),
+        );
+    }
+    for name in scalars.unwrap_or_default() {
+        bindings.insert(
+            name,
+            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
+        );
+    }
+
+    let mode: MathMode = math_mode.into();
+    let graph = bind(&expr.inner, &bindings);
+    let opt = optimize(&graph, mode, OptBudget::default()).map_err(to_py_err)?;
+    let plan = lower(&opt.graph, mode).map_err(to_py_err)?;
+    let compiled = CraneliftBackend.compile_plan(&plan).map_err(to_py_err)?;
+
+    Ok(PyCompiledPlan { inner: compiled })
 }
 
 #[pymodule]
 fn _paloverde(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(add, m)?)?;
+    m.add_class::<PyExpr>()?;
+    m.add_class::<PyMathMode>()?;
+    m.add_class::<PyCompiledPlan>()?;
+    m.add_function(wrap_pyfunction!(var, m)?)?;
+    m.add_function(wrap_pyfunction!(raster, m)?)?;
+    m.add_function(wrap_pyfunction!(lit, m)?)?;
+    m.add_function(wrap_pyfunction!(compile, m)?)?;
 
     Ok(())
 }
