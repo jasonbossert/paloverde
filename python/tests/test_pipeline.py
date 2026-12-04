@@ -59,3 +59,7 @@ def test_fast_mode_and_error_handling() -> None:
     # Deferred validation catches unbound symbols.
     with pytest.raises(ValueError, match="unbound symbol"):
         _ = pv.compile(pv.raster("missing"), rasters={})
+
+    # Scalar-only expressions are rejected at compile time.
+    with pytest.raises(ValueError, match="scalar-only"):
+        _ = pv.compile(pv.var("x") + 1.0, rasters={}, scalars=["x"])

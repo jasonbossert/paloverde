@@ -8,31 +8,31 @@ use crate::error::{PaloverdeError, Result};
 use crate::ir::semantic::{DataType, Graph, GridSpec, NodeId, RasterOp, ScalarOp};
 
 pub(super) fn reconstruct_dag(ser: &SerializeOutput, grids: &[GridSpec]) -> Result<Graph> {
-    let mut class_nodes: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut expr_class_set: HashSet<String> = HashSet::new();
+    let mut class_nodes: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut expr_class_set: HashSet<&str> = HashSet::new();
 
     for (idx, (_, node)) in ser.egraph.nodes.iter().enumerate() {
         if node.subsumed || node.op == "[...]" {
             continue;
         }
-        let cid = node.eclass.to_string();
+        let cid: &str = node.eclass.as_ref();
         if is_expr_op(&node.op) {
-            expr_class_set.insert(cid.clone());
+            expr_class_set.insert(cid);
         }
         class_nodes.entry(cid).or_default().push(idx);
     }
 
-    let mut expr_classes: Vec<String> = expr_class_set.into_iter().collect();
-    expr_classes.sort();
+    let mut expr_classes: Vec<&str> = expr_class_set.into_iter().collect();
+    expr_classes.sort_unstable();
 
-    let choice = build_acyclic_seed(ser, &expr_classes, &class_nodes);
+    let choice = build_acyclic_seed(ser, &expr_classes, &class_nodes)?;
 
-    let root_cid = ser
+    let root_cid: &str = ser
         .egraph
         .root_eclasses
         .first()
         .ok_or_else(|| PaloverdeError::Optimize("egglog serialized 0 roots".to_string()))?
-        .to_string();
+        .as_ref();
 
     let mut reconstructor = EGraphReconstructor {
         ser,
@@ -43,7 +43,7 @@ pub(super) fn reconstruct_dag(ser: &SerializeOutput, grids: &[GridSpec]) -> Resu
         visiting: HashSet::new(),
         out: Graph::new(),
     };
-    let root_id = reconstructor.visit(&root_cid)?;
+    let root_id = reconstructor.visit(root_cid)?;
     reconstructor.out.root = Some(root_id);
     Ok(reconstructor.out)
 }
@@ -64,100 +64,125 @@ fn op_cost(op: &str) -> u32 {
     }
 }
 
-fn expr_children(ser: &SerializeOutput, nid_idx: usize) -> Vec<String> {
-    let (_, node) = ser.egraph.nodes.get_index(nid_idx).unwrap();
-    let child_cls = |i: usize| ser.egraph.nodes[&node.children[i]].eclass.to_string();
-    match node.op.as_str() {
-        "SAdd" | "SMul" | "RMap1" => vec![child_cls(0), child_cls(1)],
-        "RMap2" => vec![child_cls(0), child_cls(1), child_cls(2)],
-        _ => vec![],
-    }
+fn child_class(ser: &SerializeOutput, nid_idx: usize, child_idx: usize) -> Result<&str> {
+    let (_, node) = ser.egraph.nodes.get_index(nid_idx).ok_or_else(|| {
+        PaloverdeError::Optimize(format!("invalid serialized node index {nid_idx}"))
+    })?;
+    let child_id = node.children.get(child_idx).ok_or_else(|| {
+        PaloverdeError::Optimize(format!(
+            "missing child {child_idx} on serialized op `{}`",
+            node.op
+        ))
+    })?;
+    let child = ser
+        .egraph
+        .nodes
+        .get(child_id)
+        .ok_or_else(|| PaloverdeError::Optimize(format!("dangling child node `{child_id}`")))?;
+    Ok(child.eclass.as_ref())
 }
 
-/// Selects one acyclic representative node per e-class using bottom-up rank.
+fn expr_children(ser: &SerializeOutput, nid_idx: usize) -> Result<Vec<&str>> {
+    let (_, node) = ser.egraph.nodes.get_index(nid_idx).ok_or_else(|| {
+        PaloverdeError::Optimize(format!("invalid serialized node index {nid_idx}"))
+    })?;
+    let arity = match node.op.as_str() {
+        "SAdd" | "SMul" | "RMap1" => 2,
+        "RMap2" => 3,
+        _ => 0,
+    };
+    (0..arity).map(|i| child_class(ser, nid_idx, i)).collect()
+}
+
+/// Selects one acyclic representative node per e-class via bottom-up fixed point.
 ///
-/// Rewrites can introduce cycles into the e-graph; ranking bottom-up ensures
-/// we pick the lowest-cost operator whose child e-classes already have a finite rank.
-fn build_acyclic_seed(
-    ser: &SerializeOutput,
-    classes: &[String],
-    class_nodes: &HashMap<String, Vec<usize>>,
-) -> HashMap<String, usize> {
-    let mut rank: HashMap<String, usize> = HashMap::new();
-    let mut best: HashMap<String, usize> = HashMap::new();
-    let mut step = 1usize;
+/// Rewrites can introduce cycles into the e-graph; choosing a class only once all
+/// of its expression children already have a choice guarantees an acyclic DAG.
+fn build_acyclic_seed<'a>(
+    ser: &'a SerializeOutput,
+    classes: &[&'a str],
+    class_nodes: &HashMap<&'a str, Vec<usize>>,
+) -> Result<HashMap<&'a str, usize>> {
+    let mut best: HashMap<&'a str, usize> = HashMap::new();
 
     loop {
         let mut changed = false;
-        for cid in classes {
-            let Some(nids) = class_nodes.get(cid) else {
-                continue;
-            };
+        for &cid in classes {
             if best.contains_key(cid) {
                 continue;
             }
-            let candidate = nids
-                .iter()
-                .copied()
-                .filter_map(|nid_idx| {
-                    let (_, node) = ser.egraph.nodes.get_index(nid_idx)?;
-                    if !is_expr_op(&node.op) {
-                        return None;
+            let Some(nids) = class_nodes.get(cid) else {
+                continue;
+            };
+
+            let mut candidate: Option<(u32, usize)> = None;
+            for &nid_idx in nids {
+                let Some((_, node)) = ser.egraph.nodes.get_index(nid_idx) else {
+                    continue;
+                };
+                if !is_expr_op(&node.op) {
+                    continue;
+                }
+                let children = expr_children(ser, nid_idx)?;
+                if children.iter().all(|c| best.contains_key(c)) {
+                    let cost = op_cost(&node.op);
+                    if candidate.is_none_or(|(best_cost, _)| cost < best_cost) {
+                        candidate = Some((cost, nid_idx));
                     }
-                    let ready = expr_children(ser, nid_idx)
-                        .iter()
-                        .all(|c| rank.contains_key(c));
-                    ready.then(|| (op_cost(&node.op), nid_idx))
-                })
-                .min_by_key(|&(cost, _)| cost);
+                }
+            }
 
             if let Some((_, nid_idx)) = candidate {
-                best.insert(cid.clone(), nid_idx);
-                rank.insert(cid.clone(), step);
+                best.insert(cid, nid_idx);
                 changed = true;
             }
         }
         if !changed {
             break;
         }
-        step += 1;
     }
 
-    best
+    Ok(best)
 }
 
 struct EGraphReconstructor<'a> {
     ser: &'a SerializeOutput,
     grids: &'a [GridSpec],
-    choice: &'a HashMap<String, usize>,
+    choice: &'a HashMap<&'a str, usize>,
     /// All serialized node indices per e-class, used to read `i64`/`String` leaf e-classes.
-    class_nodes: &'a HashMap<String, Vec<usize>>,
-    memo: HashMap<String, NodeId>,
-    visiting: HashSet<String>,
+    class_nodes: &'a HashMap<&'a str, Vec<usize>>,
+    memo: HashMap<&'a str, NodeId>,
+    visiting: HashSet<&'a str>,
     out: Graph,
 }
 
 impl<'a> EGraphReconstructor<'a> {
-    fn child_cls(&self, nid_idx: usize, i: usize) -> String {
-        let (_, node) = self.ser.egraph.nodes.get_index(nid_idx).unwrap();
-        self.ser.egraph.nodes[&node.children[i]].eclass.to_string()
+    fn child_cls(&self, nid_idx: usize, i: usize) -> Result<&'a str> {
+        child_class(self.ser, nid_idx, i)
     }
 
-    fn child_op(&self, nid_idx: usize, i: usize) -> &str {
-        let cls = self.child_cls(nid_idx, i);
-        let idx = self.class_nodes[&cls][0];
-        let (_, child_node) = self.ser.egraph.nodes.get_index(idx).unwrap();
-        &child_node.op
+    fn child_op(&self, nid_idx: usize, i: usize) -> Result<&'a str> {
+        let cls = self.child_cls(nid_idx, i)?;
+        let &idx = self
+            .class_nodes
+            .get(cls)
+            .and_then(|nodes| nodes.first())
+            .ok_or_else(|| PaloverdeError::Optimize(format!("empty leaf e-class `{cls}`")))?;
+        let (_, child_node) = self.ser.egraph.nodes.get_index(idx).ok_or_else(|| {
+            PaloverdeError::Optimize(format!("invalid serialized node index {idx}"))
+        })?;
+        Ok(&child_node.op)
     }
 
     fn child_i64(&self, nid_idx: usize, i: usize) -> Result<i64> {
-        let op = self.child_op(nid_idx, i);
+        let op = self.child_op(nid_idx, i)?;
         op.parse::<i64>()
             .map_err(|e| PaloverdeError::Optimize(format!("invalid i64 `{op}`: {e}")))
     }
 
-    fn child_str(&self, nid_idx: usize, i: usize) -> String {
-        self.child_op(nid_idx, i).trim_matches('"').to_string()
+    fn child_str(&self, nid_idx: usize, i: usize) -> Result<String> {
+        // Egglog serializes string literals quoted; strip the surrounding quotes.
+        Ok(self.child_op(nid_idx, i)?.trim_matches('"').to_string())
     }
 
     fn lookup_grid(&self, nid_idx: usize, i: usize) -> Result<GridSpec> {
@@ -169,11 +194,11 @@ impl<'a> EGraphReconstructor<'a> {
             .ok_or_else(|| PaloverdeError::Optimize(format!("unknown grid id {gid}")))
     }
 
-    fn visit(&mut self, cid: &str) -> Result<NodeId> {
+    fn visit(&mut self, cid: &'a str) -> Result<NodeId> {
         if let Some(&id) = self.memo.get(cid) {
             return Ok(id);
         }
-        if !self.visiting.insert(cid.to_string()) {
+        if !self.visiting.insert(cid) {
             return Err(PaloverdeError::Optimize(format!(
                 "cycle detected in serialized e-graph at class {cid}"
             )));
@@ -187,7 +212,9 @@ impl<'a> EGraphReconstructor<'a> {
             .egraph
             .nodes
             .get_index(nid_idx)
-            .unwrap()
+            .ok_or_else(|| {
+                PaloverdeError::Optimize(format!("invalid serialized node index {nid_idx}"))
+            })?
             .1
             .op
             .as_str();
@@ -198,53 +225,47 @@ impl<'a> EGraphReconstructor<'a> {
                 self.out
                     .push_scalar(ScalarOp::ConstF32(f32::from_bits(bits)))
             }
-            "SInput" => self.out.push_scalar(ScalarOp::RuntimeScalar {
-                name: self.child_str(nid_idx, 0),
+            "SInput" => self.out.push_scalar(ScalarOp::ScalarInput {
+                name: self.child_str(nid_idx, 0)?,
                 dtype: DataType::F32,
             }),
             "SParam" => {
                 let idx = usize::try_from(self.child_i64(nid_idx, 0)?)
                     .map_err(|e| PaloverdeError::Optimize(format!("invalid SParam: {e}")))?;
-                self.out.push_scalar(ScalarOp::MapCellInput(idx))
+                self.out.push_scalar(ScalarOp::CellParam(idx))
             }
             "SAdd" => {
-                let l = self.visit(&self.child_cls(nid_idx, 0))?;
-                let r = self.visit(&self.child_cls(nid_idx, 1))?;
+                let l = self.visit(self.child_cls(nid_idx, 0)?)?;
+                let r = self.visit(self.child_cls(nid_idx, 1)?)?;
                 self.out.push_scalar(ScalarOp::Add(l, r))
             }
             "SMul" => {
-                let l = self.visit(&self.child_cls(nid_idx, 0))?;
-                let r = self.visit(&self.child_cls(nid_idx, 1))?;
+                let l = self.visit(self.child_cls(nid_idx, 0)?)?;
+                let r = self.visit(self.child_cls(nid_idx, 1)?)?;
                 self.out.push_scalar(ScalarOp::Mul(l, r))
             }
             "RInput" => {
-                let name = self.child_str(nid_idx, 0);
+                let name = self.child_str(nid_idx, 0)?;
                 let grid = self.lookup_grid(nid_idx, 1)?;
-                self.out.push_raster(RasterOp::Input {
-                    name,
-                    dtype: grid.data_type,
-                    grid,
-                })
+                self.out.push_raster(RasterOp::Input { name, grid })
             }
             "RMap1" => {
-                let inp = self.visit(&self.child_cls(nid_idx, 0))?;
-                let body = self.visit(&self.child_cls(nid_idx, 1))?;
+                let inp = self.visit(self.child_cls(nid_idx, 0)?)?;
+                let body = self.visit(self.child_cls(nid_idx, 1)?)?;
                 let grid = self.lookup_grid(nid_idx, 2)?;
                 self.out.push_raster(RasterOp::Map {
                     inputs: vec![inp],
-                    out_dtype: grid.data_type,
                     body,
                     grid,
                 })
             }
             "RMap2" => {
-                let a = self.visit(&self.child_cls(nid_idx, 0))?;
-                let b = self.visit(&self.child_cls(nid_idx, 1))?;
-                let body = self.visit(&self.child_cls(nid_idx, 2))?;
+                let a = self.visit(self.child_cls(nid_idx, 0)?)?;
+                let b = self.visit(self.child_cls(nid_idx, 1)?)?;
+                let body = self.visit(self.child_cls(nid_idx, 2)?)?;
                 let grid = self.lookup_grid(nid_idx, 3)?;
                 self.out.push_raster(RasterOp::Map {
                     inputs: vec![a, b],
-                    out_dtype: grid.data_type,
                     body,
                     grid,
                 })
@@ -257,7 +278,7 @@ impl<'a> EGraphReconstructor<'a> {
         };
 
         self.visiting.remove(cid);
-        self.memo.insert(cid.to_string(), out_id);
+        self.memo.insert(cid, out_id);
         Ok(out_id)
     }
 }

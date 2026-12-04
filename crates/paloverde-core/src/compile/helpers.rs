@@ -229,6 +229,7 @@ pub(super) fn compile_local_fn(
 pub(super) struct HoistedBuffer {
     pub(super) vals: Value,
     pub(super) valid: Value,
+    pub(super) has_mask: Value,
     pub(super) stride: Value,
 }
 
@@ -236,6 +237,7 @@ impl HoistedBuffer {
     /// Loads `count` `BufferDesc` structs from `descs_ptr` into hoisted SSA values.
     pub(super) fn load_descs(cx: &mut KernelCx<'_>, descs_ptr: Value, count: usize) -> Vec<Self> {
         let ptr_ty = cx.ptr_ty();
+        let zero = cx.zero_idx();
         let desc_size = std::mem::size_of::<BufferDesc>() as i32;
         let vals_off = offset_of!(BufferDesc, vals) as i32;
         let valid_off = offset_of!(BufferDesc, valid) as i32;
@@ -244,25 +246,26 @@ impl HoistedBuffer {
         (0..count)
             .map(|k| {
                 let base = (k as i32) * desc_size;
+                let vals =
+                    cx.bcx
+                        .ins()
+                        .load(ptr_ty, MachMemFlags::trusted(), descs_ptr, base + vals_off);
+                let valid =
+                    cx.bcx
+                        .ins()
+                        .load(ptr_ty, MachMemFlags::trusted(), descs_ptr, base + valid_off);
+                let has_mask = cx.bcx.ins().icmp(IntCC::NotEqual, valid, zero);
+                let stride = cx.bcx.ins().load(
+                    ptr_ty,
+                    MachMemFlags::trusted(),
+                    descs_ptr,
+                    base + stride_off,
+                );
                 Self {
-                    vals: cx.bcx.ins().load(
-                        ptr_ty,
-                        MachMemFlags::trusted(),
-                        descs_ptr,
-                        base + vals_off,
-                    ),
-                    valid: cx.bcx.ins().load(
-                        ptr_ty,
-                        MachMemFlags::trusted(),
-                        descs_ptr,
-                        base + valid_off,
-                    ),
-                    stride: cx.bcx.ins().load(
-                        ptr_ty,
-                        MachMemFlags::trusted(),
-                        descs_ptr,
-                        base + stride_off,
-                    ),
+                    vals,
+                    valid,
+                    has_mask,
+                    stride,
                 }
             })
             .collect()
@@ -271,12 +274,6 @@ impl HoistedBuffer {
     #[inline]
     pub(super) fn row_base(&self, cx: &mut KernelCx<'_>, row: Value) -> Value {
         cx.bcx.ins().imul(row, self.stride)
-    }
-
-    #[inline]
-    pub(super) fn has_valid_mask(&self, cx: &mut KernelCx<'_>) -> Value {
-        let zero = cx.zero_idx();
-        cx.bcx.ins().icmp(IntCC::NotEqual, self.valid, zero)
     }
 
     #[inline]

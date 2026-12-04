@@ -5,10 +5,11 @@ use std::collections::HashMap;
 
 use numpy::{Element, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
 use paloverde::bind::bind;
-use paloverde::compile::{CompiledPlan, CraneliftBackend, JitBackend};
+use paloverde::compile::{CompiledPlan, compile_plan};
 use paloverde::error::PaloverdeError;
 use paloverde::execute::execute_compiled;
 use paloverde::ir::ast::{Expr, lit as rs_lit, raster as rs_raster, var as rs_var};
+use paloverde::ir::physical::OutputTarget;
 use paloverde::ir::semantic::{
     DataType, GridSpec, Layout, MathMode, MetadataBinding, ScalarMetadata,
 };
@@ -41,6 +42,7 @@ fn require_c_contiguous<'py, T: Element>(
     kind: &str,
     name: &str,
 ) -> PyResult<&'py [T]> {
+    // `as_slice()` also accepts Fortran-contiguous arrays, so check C-order explicitly.
     if !arr.is_c_contiguous() {
         return Err(PyValueError::new_err(format!(
             "{kind} `{name}` must be C-contiguous"
@@ -221,7 +223,7 @@ impl PyCompiledPlan {
         let mut rt_inputs: HashMap<String, RuntimeValue<'_>> =
             HashMap::with_capacity(views.len() + scalars.len());
         for (name, view) in &views {
-            rt_inputs.insert(name.clone(), RuntimeValue::RasterView(*view));
+            rt_inputs.insert(name.clone(), RuntimeValue::Raster(*view));
         }
         for (name, val) in &scalars {
             rt_inputs.insert(name.clone(), RuntimeValue::ScalarF32(*val));
@@ -287,7 +289,12 @@ pub fn compile(
     let graph = bind(&expr.inner, &bindings);
     let opt = optimize(&graph, mode, OptBudget::default()).map_err(to_py_err)?;
     let plan = lower(&opt.graph, mode).map_err(to_py_err)?;
-    let compiled = CraneliftBackend.compile_plan(&plan).map_err(to_py_err)?;
+    if matches!(plan.output, OutputTarget::Scalar { .. }) {
+        return Err(PyValueError::new_err(
+            "scalar-only expressions are not supported by Python compile(); expression must produce a raster",
+        ));
+    }
+    let compiled = compile_plan(&plan).map_err(to_py_err)?;
 
     Ok(PyCompiledPlan { inner: compiled })
 }

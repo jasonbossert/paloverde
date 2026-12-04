@@ -98,6 +98,7 @@ pub fn optimize(graph: &Graph, math_mode: MathMode, budget: OptBudget) -> Result
     eg.parse_and_run_program(None, &emitter.program)
         .map_err(|e| PaloverdeError::Optimize(format!("egglog build error: {e}")))?;
 
+    // Strict mode skips algebraic rewrites but still round-trips through egglog.
     if math_mode == MathMode::Fast {
         eg.parse_and_run_program(None, EGGLOG_FAST_RULES)
             .map_err(|e| PaloverdeError::Optimize(format!("egglog rules error: {e}")))?;
@@ -148,7 +149,7 @@ mod tests {
 
     use super::*;
     use crate::bind::bind;
-    use crate::compile::{CraneliftBackend, JitBackend};
+    use crate::compile::compile_plan;
     use crate::execute::{eval_reference, execute_compiled};
     use crate::ir::ast::{lit, raster, var};
     use crate::ir::semantic::{
@@ -190,13 +191,13 @@ mod tests {
         assert_eq!(fast_maps, 2);
 
         let plan = lower(&fast_res.graph, MathMode::Fast).unwrap();
-        let compiled = CraneliftBackend.compile_plan(&plan).unwrap();
+        let compiled = compile_plan(&plan).unwrap();
 
         let dem = RasterBuffer::from_vec(grid, vec![1.0, 2.0, 3.0, 4.0]).unwrap();
         let bias = RasterBuffer::from_vec(grid, vec![0.5, -1.0, 2.0, 0.0]).unwrap();
         let inputs = HashMap::from([
-            ("dem".to_string(), RuntimeValue::Raster(&dem)),
-            ("bias".to_string(), RuntimeValue::Raster(&bias)),
+            ("dem".to_string(), RuntimeValue::from(&dem)),
+            ("bias".to_string(), RuntimeValue::from(&bias)),
         ]);
         let ref_out = eval_reference(&graph, &inputs)
             .unwrap()

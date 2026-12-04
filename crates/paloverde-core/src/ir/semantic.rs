@@ -95,12 +95,12 @@ impl fmt::Display for NodeId {
 pub enum ScalarOp {
     ConstF32(f32),
     /// Named runtime scalar input (e.g. `var("scale")`).
-    RuntimeScalar {
+    ScalarInput {
         name: String,
         dtype: DataType,
     },
     /// Positional cell input inside a `RasterOp::Map` body, indexing into `Map::inputs`.
-    MapCellInput(usize),
+    CellParam(usize),
     Add(NodeId, NodeId),
     Mul(NodeId, NodeId),
 }
@@ -109,13 +109,11 @@ pub enum ScalarOp {
 pub enum RasterOp {
     Input {
         name: String,
-        dtype: DataType,
         grid: GridSpec,
     },
     /// Fused pointwise raster operation over one or more aligned input rasters.
     Map {
         inputs: Vec<NodeId>,
-        out_dtype: DataType,
         body: NodeId,
         grid: GridSpec,
     },
@@ -146,11 +144,11 @@ impl GraphNode {
 
     pub fn dtype(&self) -> DataType {
         match self {
-            GraphNode::Raster(RasterOp::Input { dtype, .. }) => *dtype,
-            GraphNode::Raster(RasterOp::Map { out_dtype, .. }) => *out_dtype,
+            GraphNode::Raster(RasterOp::Input { grid, .. })
+            | GraphNode::Raster(RasterOp::Map { grid, .. }) => grid.data_type,
             GraphNode::Scalar(ScalarOp::ConstF32(_)) => DataType::F32,
-            GraphNode::Scalar(ScalarOp::RuntimeScalar { dtype, .. }) => *dtype,
-            GraphNode::Scalar(ScalarOp::MapCellInput(_))
+            GraphNode::Scalar(ScalarOp::ScalarInput { dtype, .. }) => *dtype,
+            GraphNode::Scalar(ScalarOp::CellParam(_))
             | GraphNode::Scalar(ScalarOp::Add(_, _))
             | GraphNode::Scalar(ScalarOp::Mul(_, _)) => DataType::F32,
         }
@@ -246,8 +244,8 @@ impl Graph {
                     stack.push(*body);
                 }
                 GraphNode::Scalar(ScalarOp::ConstF32(_))
-                | GraphNode::Scalar(ScalarOp::RuntimeScalar { .. })
-                | GraphNode::Scalar(ScalarOp::MapCellInput(_)) => {}
+                | GraphNode::Scalar(ScalarOp::ScalarInput { .. })
+                | GraphNode::Scalar(ScalarOp::CellParam(_)) => {}
                 GraphNode::Scalar(ScalarOp::Add(lhs, rhs))
                 | GraphNode::Scalar(ScalarOp::Mul(lhs, rhs)) => {
                     stack.push(*lhs);

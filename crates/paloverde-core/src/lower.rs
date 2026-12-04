@@ -79,7 +79,6 @@ impl<'a> RasterLowerer<'a> {
             outputs: vec![(out_buf, root_ssa)],
             scalar_inputs: self.kernel.scalar_inputs,
             ops: self.kernel.ops,
-            math_mode,
         };
 
         Ok(PhysicalPlan {
@@ -141,9 +140,6 @@ struct KernelBuilder<'a> {
     ops: Vec<KernelOp>,
     scalar_inputs: Vec<String>,
     scalar_idx_by_name: HashMap<String, usize>,
-    /// Memoizes parameterless scalar subgraphs across the whole kernel;
-    /// `Map` bodies also use a per-call `local_memo` because `params` vary per `Map`.
-    global_scalar_memo: HashMap<NodeId, usize>,
 }
 
 impl<'a> KernelBuilder<'a> {
@@ -153,7 +149,6 @@ impl<'a> KernelBuilder<'a> {
             ops: Vec::new(),
             scalar_inputs: Vec::new(),
             scalar_idx_by_name: HashMap::new(),
-            global_scalar_memo: HashMap::new(),
         }
     }
 
@@ -177,11 +172,6 @@ impl<'a> KernelBuilder<'a> {
         if let Some(&ssa) = local_memo.get(&id) {
             return Ok(ssa);
         }
-        if params.is_empty()
-            && let Some(&ssa) = self.global_scalar_memo.get(&id)
-        {
-            return Ok(ssa);
-        }
 
         let node = self
             .graph
@@ -195,7 +185,7 @@ impl<'a> KernelBuilder<'a> {
 
         let ssa = match op {
             ScalarOp::ConstF32(v) => self.push_op(KernelOp::ConstF32(*v)),
-            ScalarOp::RuntimeScalar { name, .. } => {
+            ScalarOp::ScalarInput { name, .. } => {
                 let s_idx = if let Some(&idx) = self.scalar_idx_by_name.get(name) {
                     idx
                 } else {
@@ -206,9 +196,9 @@ impl<'a> KernelBuilder<'a> {
                 };
                 self.push_op(KernelOp::ScalarInput(s_idx))
             }
-            ScalarOp::MapCellInput(p_idx) => *params.get(*p_idx).ok_or_else(|| {
+            ScalarOp::CellParam(p_idx) => *params.get(*p_idx).ok_or_else(|| {
                 PaloverdeError::Lowering(format!(
-                    "MapCellInput({p_idx}) out of bounds during lowering"
+                    "CellParam({p_idx}) out of bounds during lowering"
                 ))
             })?,
             ScalarOp::Add(lhs, rhs) => {
@@ -224,9 +214,6 @@ impl<'a> KernelBuilder<'a> {
         };
 
         local_memo.insert(id, ssa);
-        if params.is_empty() {
-            self.global_scalar_memo.insert(id, ssa);
-        }
         Ok(ssa)
     }
 }
