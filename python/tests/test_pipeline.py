@@ -27,7 +27,9 @@ def test_e2e_raster_pipeline_with_masks_and_polymorphic_shapes() -> None:
     assert out.dtype == np.float32
     assert out_mask is not None
     assert out_mask.dtype == bool
-    np.testing.assert_array_equal(out, np.array([[6.25, 25.0], [0.0, 49.0]], dtype=np.float32))
+    np.testing.assert_array_equal(
+        out, np.array([[6.25, 25.0], [0.0, 49.0]], dtype=np.float32)
+    )
     np.testing.assert_array_equal(out_mask, dem_mask)
 
     # Reuse the same compiled plan on a different shape without recompiling.

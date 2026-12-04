@@ -61,10 +61,12 @@ pub fn execute_compiled(
     }
 }
 
+type ResolvedInputs<'a> = (Vec<Option<RasterView<'a>>>, Option<(usize, usize)>);
+
 fn resolve_input_views<'a>(
     plan: &PhysicalPlan,
     inputs: &'a HashMap<String, RuntimeValue<'a>>,
-) -> Result<(Vec<Option<RasterView<'a>>>, Option<(usize, usize)>)> {
+) -> Result<ResolvedInputs<'a>> {
     let mut runtime_shape: Option<(usize, usize)> = None;
     let mut input_views: Vec<Option<RasterView<'a>>> = vec![None; plan.buffers.len()];
 
@@ -151,9 +153,7 @@ fn run_jit_segment(
         .outputs
         .iter()
         .map(|(bid, _)| {
-            let buf = owned_bufs[bid.0]
-                .as_mut()
-                .expect("output buffer allocated");
+            let buf = owned_bufs[bid.0].as_mut().expect("output buffer allocated");
             BufferDesc {
                 vals: buf.values.as_mut_ptr(),
                 valid: buf

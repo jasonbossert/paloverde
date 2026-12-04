@@ -198,7 +198,10 @@ mod tests {
             ("dem".to_string(), RuntimeValue::Raster(&dem)),
             ("bias".to_string(), RuntimeValue::Raster(&bias)),
         ]);
-        let ref_out = eval_reference(&graph, &inputs).unwrap().into_raster().unwrap();
+        let ref_out = eval_reference(&graph, &inputs)
+            .unwrap()
+            .into_raster()
+            .unwrap();
         let jit_out = execute_compiled(&compiled, &inputs)
             .unwrap()
             .into_raster()

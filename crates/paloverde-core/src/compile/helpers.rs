@@ -33,13 +33,7 @@ impl<'a> KernelCx<'a> {
         bcx.switch_to_block(entry);
         bcx.seal_block(entry);
         let params = bcx.block_params(entry).to_vec();
-        (
-            Self {
-                bcx,
-                target_config,
-            },
-            params,
-        )
+        (Self { bcx, target_config }, params)
     }
 
     #[inline]
@@ -240,11 +234,7 @@ pub(super) struct HoistedBuffer {
 
 impl HoistedBuffer {
     /// Loads `count` `BufferDesc` structs from `descs_ptr` into hoisted SSA values.
-    pub(super) fn load_descs(
-        cx: &mut KernelCx<'_>,
-        descs_ptr: Value,
-        count: usize,
-    ) -> Vec<Self> {
+    pub(super) fn load_descs(cx: &mut KernelCx<'_>, descs_ptr: Value, count: usize) -> Vec<Self> {
         let ptr_ty = cx.ptr_ty();
         let desc_size = std::mem::size_of::<BufferDesc>() as i32;
         let vals_off = offset_of!(BufferDesc, vals) as i32;
@@ -255,10 +245,12 @@ impl HoistedBuffer {
             .map(|k| {
                 let base = (k as i32) * desc_size;
                 Self {
-                    vals: cx
-                        .bcx
-                        .ins()
-                        .load(ptr_ty, MachMemFlags::trusted(), descs_ptr, base + vals_off),
+                    vals: cx.bcx.ins().load(
+                        ptr_ty,
+                        MachMemFlags::trusted(),
+                        descs_ptr,
+                        base + vals_off,
+                    ),
                     valid: cx.bcx.ins().load(
                         ptr_ty,
                         MachMemFlags::trusted(),
@@ -296,17 +288,9 @@ impl HoistedBuffer {
     }
 
     #[inline]
-    pub(super) fn store_f32(
-        &self,
-        cx: &mut KernelCx<'_>,
-        row_base: Value,
-        col: Value,
-        val: Value,
-    ) {
+    pub(super) fn store_f32(&self, cx: &mut KernelCx<'_>, row_base: Value, col: Value, val: Value) {
         let addr = self.f32_addr(cx, row_base, col);
-        cx.bcx
-            .ins()
-            .store(MachMemFlags::trusted(), val, addr, 0);
+        cx.bcx.ins().store(MachMemFlags::trusted(), val, addr, 0);
     }
 
     #[inline]
@@ -333,9 +317,7 @@ impl HoistedBuffer {
     ) {
         let elem_idx = cx.bcx.ins().iadd(row_base, col);
         let addr = cx.bcx.ins().iadd(self.valid, elem_idx);
-        cx.bcx
-            .ins()
-            .store(MachMemFlags::trusted(), valid, addr, 0);
+        cx.bcx.ins().store(MachMemFlags::trusted(), valid, addr, 0);
     }
 
     #[inline]

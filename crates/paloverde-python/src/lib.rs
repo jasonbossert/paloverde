@@ -75,15 +75,21 @@ fn borrow_numpy_views<'py>(
             None
         };
 
-        views.insert(name.clone(), RasterView { grid, values, valid });
+        views.insert(
+            name.clone(),
+            RasterView {
+                grid,
+                values,
+                valid,
+            },
+        );
     }
     Ok(views)
 }
 
-fn raster_buffer_to_numpy(
-    py: Python<'_>,
-    buf: RasterBuffer,
-) -> PyResult<(Py<PyArray2<f32>>, Option<Py<PyArray2<bool>>>)> {
+type PyRasterOutput = (Py<PyArray2<f32>>, Option<Py<PyArray2<bool>>>);
+
+fn raster_buffer_to_numpy(py: Python<'_>, buf: RasterBuffer) -> PyResult<PyRasterOutput> {
     let (rows, cols) = buf.grid.shape;
     let out_arr = PyArray2::<f32>::zeros(py, [rows, cols], false);
     // SAFETY: `out_arr` was just allocated with shape `[rows, cols]` in C-order
@@ -118,7 +124,12 @@ fn raster_buffer_to_numpy(
 
 /// Lazy expression DAG handle (`unsendable` because `Expr` wraps `Rc<ExprKind>`).
 #[gen_stub_pyclass]
-#[pyclass(name = "Expr", module = "paloverde._paloverde", unsendable, from_py_object)]
+#[pyclass(
+    name = "Expr",
+    module = "paloverde._paloverde",
+    unsendable,
+    from_py_object
+)]
 #[derive(Clone)]
 pub struct PyExpr {
     inner: Expr,
@@ -153,7 +164,13 @@ impl PyExpr {
 }
 
 #[gen_stub_pyclass_enum]
-#[pyclass(name = "MathMode", module = "paloverde._paloverde", eq, eq_int, from_py_object)]
+#[pyclass(
+    name = "MathMode",
+    module = "paloverde._paloverde",
+    eq,
+    eq_int,
+    from_py_object
+)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PyMathMode {
     Strict,
@@ -196,7 +213,7 @@ impl PyCompiledPlan {
         ))]
         masks: Option<HashMap<String, PyReadonlyArray2<'py, bool>>>,
         scalars: Option<HashMap<String, f32>>,
-    ) -> PyResult<(Py<PyArray2<f32>>, Option<Py<PyArray2<bool>>>)> {
+    ) -> PyResult<PyRasterOutput> {
         let masks = masks.unwrap_or_default();
         let scalars = scalars.unwrap_or_default();
 

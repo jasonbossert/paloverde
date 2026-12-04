@@ -179,16 +179,24 @@ impl<'a> EGraphReconstructor<'a> {
             )));
         }
 
-        let nid_idx = *self
-            .choice
-            .get(cid)
-            .ok_or_else(|| PaloverdeError::Optimize(format!("no acyclic choice for class {cid}")))?;
-        let op = self.ser.egraph.nodes.get_index(nid_idx).unwrap().1.op.as_str();
+        let nid_idx = *self.choice.get(cid).ok_or_else(|| {
+            PaloverdeError::Optimize(format!("no acyclic choice for class {cid}"))
+        })?;
+        let op = self
+            .ser
+            .egraph
+            .nodes
+            .get_index(nid_idx)
+            .unwrap()
+            .1
+            .op
+            .as_str();
 
         let out_id = match op {
             "SConstBits" => {
                 let bits = self.child_i64(nid_idx, 0)? as u32;
-                self.out.push_scalar(ScalarOp::ConstF32(f32::from_bits(bits)))
+                self.out
+                    .push_scalar(ScalarOp::ConstF32(f32::from_bits(bits)))
             }
             "SInput" => self.out.push_scalar(ScalarOp::RuntimeScalar {
                 name: self.child_str(nid_idx, 0),
