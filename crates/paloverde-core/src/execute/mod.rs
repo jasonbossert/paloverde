@@ -116,8 +116,8 @@ mod tests {
             .count();
         assert_eq!(map_count, 3, "expected scale, +bias, and square Map nodes");
 
-        let dem = RasterBuffer::with_valid(grid, vec![1.0, 2.0, 99.0, 4.0], vec![1, 1, 0, 1])
-            .unwrap();
+        let dem =
+            RasterBuffer::with_valid(grid, vec![1.0, 2.0, 99.0, 4.0], vec![1, 1, 0, 1]).unwrap();
         let bias = RasterBuffer::from_vec(grid, vec![0.5, 1.0, 2.0, -1.0]).unwrap();
         let inputs = HashMap::from([
             ("dem".to_string(), RuntimeValue::Raster(&dem)),
@@ -252,10 +252,16 @@ mod tests {
                 .into_raster()
                 .unwrap();
 
-            assert_eq!(jit_out.valid, ref_out.valid, "valid mask mismatch for {shape:?}");
+            assert_eq!(
+                jit_out.valid, ref_out.valid,
+                "valid mask mismatch for {shape:?}"
+            );
             let jit_bits: Vec<u32> = jit_out.values.iter().map(|v| v.to_bits()).collect();
             let ref_bits: Vec<u32> = ref_out.values.iter().map(|v| v.to_bits()).collect();
-            assert_eq!(jit_bits, ref_bits, "to_bits() parity mismatch for {shape:?}");
+            assert_eq!(
+                jit_bits, ref_bits,
+                "to_bits() parity mismatch for {shape:?}"
+            );
         }
     }
 }

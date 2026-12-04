@@ -22,7 +22,7 @@ pub enum MathMode {
     /// Preserves exact IEEE-754 evaluation order.
     #[default]
     Strict,
-    
+
     /// Enables algebraic identities in `optimize` (e.g. `x * 0 -> 0`, `x * 1 -> x`).
     Fast,
 }
@@ -161,9 +161,9 @@ impl GraphNode {
 ///
 /// `NodeId`s index `nodes` within this `Graph` only. `bind` records type/grid issues
 /// into `deferred_errors` so `validate()` can report all errors reachable from `root`.
-/// 
+///
 /// `Graph` is append-only and does not need to worry about deletion and empty-pointer tracking
-/// within the arena. 
+/// within the arena.
 #[derive(Debug, Default, Clone)]
 pub struct Graph {
     pub nodes: Vec<GraphNode>,

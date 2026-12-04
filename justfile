@@ -22,6 +22,25 @@ check:
 # Run full pipeline: stubs -> build -> typecheck -> tests
 all: dev check
 
+# Run Rust CI checks (fmt, clippy, tests with -Dwarnings)
+ci-rust:
+    RUSTFLAGS="-Dwarnings" cargo fmt --all -- --check
+    RUSTFLAGS="-Dwarnings" cargo clippy --workspace --all-targets --all-features
+    RUSTFLAGS="-Dwarnings" cargo test --workspace --all-features --exclude paloverde-python
+
+# Run Python CI checks (sync, ruff, stubs diff, ty, pytest)
+ci-python:
+    uv sync --all-groups --all-extras
+    uv run --no-sync ruff check
+    uv run --no-sync ruff format --check
+    just stubs
+    git diff --exit-code -- python/src/paloverde/_paloverde/
+    uv run --no-sync ty check
+    uv run --no-sync pytest
+
+# Run all CI and documentation checks locally
+ci: ci-rust ci-python docs
+
 # Build documentation with Zensical
 docs: dev
     uv run --group docs zensical build --clean

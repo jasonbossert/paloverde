@@ -63,10 +63,12 @@ impl<'a> Binder<'a> {
 
     fn bind_var(&mut self, name: &str) -> NodeId {
         match self.bindings.get(name) {
-            Some(MetadataBinding::Scalar(meta)) => self.graph.push_scalar(ScalarOp::RuntimeScalar {
-                name: name.to_string(),
-                dtype: meta.data_type,
-            }),
+            Some(MetadataBinding::Scalar(meta)) => {
+                self.graph.push_scalar(ScalarOp::RuntimeScalar {
+                    name: name.to_string(),
+                    dtype: meta.data_type,
+                })
+            }
             Some(MetadataBinding::Grid(_)) => {
                 self.record_placeholder_error(ValidationError::KindMismatch {
                     name: name.to_string(),

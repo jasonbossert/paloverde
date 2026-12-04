@@ -249,11 +249,7 @@ fn run_pipeline_parity(
     }
 }
 
-fn make_raster(
-    grid: GridSpec,
-    vals: Vec<f32>,
-    mask: Option<Vec<u8>>,
-) -> RasterBuffer {
+fn make_raster(grid: GridSpec, vals: Vec<f32>, mask: Option<Vec<u8>>) -> RasterBuffer {
     match mask {
         Some(m) => RasterBuffer::with_valid(grid, vals, m).expect("valid raster"),
         None => RasterBuffer::from_vec(grid, vals).expect("raster"),
