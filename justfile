@@ -25,7 +25,7 @@ all: dev check
 # Run Rust CI checks (fmt, clippy, tests with -Dwarnings)
 ci-rust:
     RUSTFLAGS="-Dwarnings" cargo fmt --all -- --check
-    RUSTFLAGS="-Dwarnings" cargo clippy --workspace --all-targets --all-features
+    RUSTFLAGS="-Dwarnings" cargo clippy --workspace --all-targets --all-features --exclude paloverde-python
     RUSTFLAGS="-Dwarnings" cargo test --workspace --all-features --exclude paloverde-python
 
 # Run Python CI checks (sync, ruff, stubs diff, ty, pytest)
