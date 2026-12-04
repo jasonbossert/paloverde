@@ -12,7 +12,7 @@ env:
 jobs:
   # 1. Rust formatting, linting, and unit/integration tests
   rust:
-    name: CI Rust (${{ matrix.os }})
+    name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -40,7 +40,7 @@ jobs:
 
   # 2. Build Python extension, verify .pyi stubs, lint/format, typecheck, and test
   python:
-    name: CI Python (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    name: Python (${{ matrix.os }} / Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
