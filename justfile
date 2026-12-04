@@ -4,7 +4,7 @@ default:
 
 # Regenerate .pyi type stubs from Rust
 stubs:
-    uv run --no-sync sh -c 'PYTHONHOME=$(python -c "import sys; print(sys.base_prefix)") cargo run --bin stub_gen --no-default-features'
+    uv run --no-sync sh -c 'PYTHONHOME=$(python -c "import sys; print(sys.base_prefix)") cargo run --bin stub_gen --all-features'
 
 # Rebuild the Rust extension in editable mode via uv
 build:
