@@ -12,7 +12,7 @@ permissions:
 jobs:
   # 0. Fail fast if the git tag doesn't match Cargo.toml's workspace version
   verify-version:
-    name: Release Verify Version
+    name: Verify Version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -27,7 +27,7 @@ jobs:
 
   # 1. Publish all publishable Rust crates in topological order
   publish-crates:
-    name: Release Publish Crates
+    name: Publish Crates
     needs: [verify-version]
     runs-on: ubuntu-latest
     environment:
@@ -48,7 +48,7 @@ jobs:
 
   # 2. Build cross-platform Python wheels via maturin
   build-wheels:
-    name: Release Build Wheels (${{ matrix.os }})
+    name: Build Wheels (${{ matrix.os }})
     needs: [verify-version]
     runs-on: ${{ matrix.os }}
     strategy:
@@ -73,7 +73,7 @@ jobs:
 
   # 3. Build source distribution (sdist)
   build-sdist:
-    name: Release Build Sdist
+    name: Build Sdist
     needs: [verify-version]
     runs-on: ubuntu-latest
     steps:
@@ -91,7 +91,7 @@ jobs:
 
   # 4. Publish all wheels + sdist to PyPI and create GitHub Release
   publish-pypi:
-    name: Release Publish PyPI & GitHub
+    name: Publish PyPI & GitHub
     needs: [publish-crates, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     environment:

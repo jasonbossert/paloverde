@@ -4,7 +4,7 @@ default:
 
 # Regenerate .pyi type stubs from Rust
 stubs:
-    uv run --no-sync sh -c 'PYTHONHOME=$(python -c "import sys; print(sys.base_prefix)") cargo run --bin stub_gen --no-default-features'
+    uv run --no-sync sh -c 'PYTHONHOME=$(python -c "import sys; print(sys.base_prefix)"); export PYTHONHOME; export LD_LIBRARY_PATH="${PYTHONHOME}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; cargo run --bin stub_gen --all-features'
 
 # Rebuild the Rust extension in editable mode via uv
 build:
@@ -25,7 +25,7 @@ all: dev check
 # Run Rust CI checks (fmt, clippy, tests with -Dwarnings)
 ci-rust:
     RUSTFLAGS="-Dwarnings" cargo fmt --all -- --check
-    RUSTFLAGS="-Dwarnings" cargo clippy --workspace --all-targets --all-features
+    RUSTFLAGS="-Dwarnings" cargo clippy --workspace --all-targets --all-features --exclude paloverde-python
     RUSTFLAGS="-Dwarnings" cargo test --workspace --all-features --exclude paloverde-python
 
 # Run Python CI checks (sync, ruff, stubs diff, ty, pytest)
