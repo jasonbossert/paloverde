@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::error::ValidationError;
 use crate::ir::ast::{Expr, ExprKind};
 use crate::ir::semantic::{
-    DataType, Graph, GraphNode, GridSpec, MetadataBinding, NodeId, RasterOp, ScalarOp,
+    Graph, GraphNode, GridSpec, MetadataBinding, NodeId, RasterOp, ScalarOp,
 };
 
 /// Binds an `Expr` DAG against named metadata bindings, producing a `Graph`
@@ -18,6 +18,7 @@ pub fn bind(expr: &Expr, bindings: &HashMap<String, MetadataBinding>) -> Graph {
         bindings,
         graph: Graph::new(),
         memo: HashMap::new(),
+        raster_inputs: HashMap::new(),
     };
     let root = binder.bind_expr(expr);
     binder.graph.root = Some(root);
@@ -28,6 +29,7 @@ struct Binder<'a> {
     bindings: &'a HashMap<String, MetadataBinding>,
     graph: Graph,
     memo: HashMap<usize, NodeId>,
+    raster_inputs: HashMap<String, NodeId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -63,12 +65,10 @@ impl<'a> Binder<'a> {
 
     fn bind_var(&mut self, name: &str) -> NodeId {
         match self.bindings.get(name) {
-            Some(MetadataBinding::Scalar(meta)) => {
-                self.graph.push_scalar(ScalarOp::RuntimeScalar {
-                    name: name.to_string(),
-                    dtype: meta.data_type,
-                })
-            }
+            Some(MetadataBinding::Scalar(meta)) => self.graph.push_scalar(ScalarOp::ScalarInput {
+                name: name.to_string(),
+                dtype: meta.data_type,
+            }),
             Some(MetadataBinding::Grid(_)) => {
                 self.record_placeholder_error(ValidationError::KindMismatch {
                     name: name.to_string(),
@@ -81,12 +81,18 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_raster(&mut self, name: &str) -> NodeId {
+        if let Some(&id) = self.raster_inputs.get(name) {
+            return id;
+        }
         match self.bindings.get(name) {
-            Some(MetadataBinding::Grid(grid)) => self.graph.push_raster(RasterOp::Input {
-                name: name.to_string(),
-                dtype: grid.data_type,
-                grid: *grid,
-            }),
+            Some(MetadataBinding::Grid(grid)) => {
+                let id = self.graph.push_raster(RasterOp::Input {
+                    name: name.to_string(),
+                    grid: *grid,
+                });
+                self.raster_inputs.insert(name.to_string(), id);
+                id
+            }
             Some(MetadataBinding::Scalar(_)) => {
                 self.record_placeholder_error(ValidationError::KindMismatch {
                     name: name.to_string(),
@@ -108,12 +114,11 @@ impl<'a> Binder<'a> {
         match (lhs_grid, rhs_grid) {
             (None, None) => self.push_scalar_binop(op, lhs_id, rhs_id),
             (Some(l_grid), Some(r_grid)) => {
-                let p0 = self.graph.push_scalar(ScalarOp::MapCellInput(0));
-                let p1 = self.graph.push_scalar(ScalarOp::MapCellInput(1));
+                let p0 = self.graph.push_scalar(ScalarOp::CellParam(0));
+                let p1 = self.graph.push_scalar(ScalarOp::CellParam(1));
                 let body = self.push_scalar_binop(op, p0, p1);
                 let out_id = self.graph.push_raster(RasterOp::Map {
                     inputs: vec![lhs_id, rhs_id],
-                    out_dtype: l_grid.data_type,
                     body,
                     grid: l_grid,
                 });
@@ -129,12 +134,12 @@ impl<'a> Binder<'a> {
                 out_id
             }
             (Some(grid), None) => {
-                let p0 = self.graph.push_scalar(ScalarOp::MapCellInput(0));
+                let p0 = self.graph.push_scalar(ScalarOp::CellParam(0));
                 let body = self.push_scalar_binop(op, p0, rhs_id);
                 self.push_unary_map(lhs_id, body, grid)
             }
             (None, Some(grid)) => {
-                let p0 = self.graph.push_scalar(ScalarOp::MapCellInput(0));
+                let p0 = self.graph.push_scalar(ScalarOp::CellParam(0));
                 let body = self.push_scalar_binop(op, lhs_id, p0);
                 self.push_unary_map(rhs_id, body, grid)
             }
@@ -142,14 +147,8 @@ impl<'a> Binder<'a> {
     }
 
     fn push_unary_map(&mut self, input: NodeId, body: NodeId, grid: GridSpec) -> NodeId {
-        let out_dtype = self
-            .graph
-            .get(input)
-            .map(GraphNode::dtype)
-            .unwrap_or(DataType::F32);
         self.graph.push_raster(RasterOp::Map {
             inputs: vec![input],
-            out_dtype,
             body,
             grid,
         })
@@ -160,5 +159,63 @@ impl<'a> Binder<'a> {
             BinOp::Add => self.graph.push_scalar(ScalarOp::Add(lhs, rhs)),
             BinOp::Mul => self.graph.push_scalar(ScalarOp::Mul(lhs, rhs)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::PaloverdeError;
+    use crate::ir::ast::{raster, var};
+    use crate::ir::semantic::{DataType, Layout};
+
+    #[test]
+    fn validation_reports_unbound_and_grid_mismatch() {
+        let expr = raster("a") + raster("b");
+        let g1 = GridSpec::new(Layout::RowMajor, DataType::F32, (2, 2));
+        let g2 = GridSpec::new(Layout::RowMajor, DataType::F32, (3, 2));
+        let bindings = HashMap::from([
+            ("a".to_string(), MetadataBinding::Grid(g1)),
+            ("b".to_string(), MetadataBinding::Grid(g2)),
+        ]);
+        let graph = bind(&expr, &bindings);
+        let err = graph.validate().unwrap_err();
+        match err {
+            PaloverdeError::Validation(report) => {
+                assert_eq!(report.errors.len(), 1);
+                assert!(matches!(
+                    report.errors[0].1,
+                    ValidationError::GridMismatch { .. }
+                ));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let unbound = bind(&var("missing"), &HashMap::new());
+        let err = unbound.validate().unwrap_err();
+        match err {
+            PaloverdeError::Validation(report) => {
+                assert!(matches!(
+                    report.errors[0].1,
+                    ValidationError::UnboundSymbol(ref s) if s == "missing"
+                ));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deduplicates_repeated_raster_inputs_by_name() {
+        let expr = raster("dem") + raster("dem");
+        let grid = GridSpec::new(Layout::RowMajor, DataType::F32, (2, 2));
+        let bindings = HashMap::from([("dem".to_string(), MetadataBinding::Grid(grid))]);
+        let graph = bind(&expr, &bindings);
+
+        let input_count = graph
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, GraphNode::Raster(RasterOp::Input { .. })))
+            .count();
+        assert_eq!(input_count, 1);
     }
 }

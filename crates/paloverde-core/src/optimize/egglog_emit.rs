@@ -48,10 +48,10 @@ impl<'a> EgglogEmitter<'a> {
             GraphNode::Scalar(ScalarOp::ConstF32(v)) => {
                 format!("(SConstBits {})", v.to_bits() as i64)
             }
-            GraphNode::Scalar(ScalarOp::RuntimeScalar { name, .. }) => {
+            GraphNode::Scalar(ScalarOp::ScalarInput { name, .. }) => {
                 format!("(SInput {:?})", name)
             }
-            GraphNode::Scalar(ScalarOp::MapCellInput(idx)) => format!("(SParam {idx})"),
+            GraphNode::Scalar(ScalarOp::CellParam(idx)) => format!("(SParam {idx})"),
             GraphNode::Scalar(ScalarOp::Add(l, r)) => {
                 self.emit(*l)?;
                 self.emit(*r)?;

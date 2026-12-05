@@ -42,7 +42,6 @@ pub struct JitSegment {
     pub outputs: Vec<(BufferId, usize)>,
     pub scalar_inputs: Vec<String>,
     pub ops: Vec<KernelOp>,
-    pub math_mode: MathMode,
 }
 
 /// Execution segment in a `PhysicalPlan`.

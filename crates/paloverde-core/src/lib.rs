@@ -6,7 +6,7 @@
 //!   ──▶ bind::bind()              ──▶ ir::semantic::Graph        (bound & deferred-validated)
 //!   ──▶ optimize::optimize()      ──▶ ir::semantic::Graph        (bounded egglog rewrites)
 //!   ──▶ lower::lower()            ──▶ ir::physical::PhysicalPlan (fused SSA segments)
-//!   ──▶ compile::CraneliftBackend ──▶ compile::CompiledPlan      (native JIT code)
+//!   ──▶ compile::compile_plan()   ──▶ compile::CompiledPlan      (native JIT code)
 //!   ──▶ execute::execute_compiled() / eval_reference() ──▶ execute::EvalResult
 //! ```
 

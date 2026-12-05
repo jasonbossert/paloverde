@@ -20,9 +20,6 @@
 uv add paloverde
 # Or with pip:
 pip install paloverde
-
-# With optional extras:
-uv add "paloverde[gpu]"
 ```
 
 ### Rust

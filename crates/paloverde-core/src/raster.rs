@@ -92,10 +92,26 @@ pub struct RasterView<'a> {
     pub valid: Option<&'a [u8]>,
 }
 
+impl RasterView<'_> {
+    /// Copies this borrowed view into an owned `RasterBuffer`.
+    pub fn to_buffer(&self) -> RasterBuffer {
+        RasterBuffer {
+            grid: self.grid,
+            values: self.values.to_vec(),
+            valid: self.valid.map(|m| m.to_vec()),
+        }
+    }
+}
+
 /// Runtime input value bound to a named AST parameter (`var` or `raster`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeValue<'a> {
     ScalarF32(f32),
-    Raster(&'a RasterBuffer),
-    RasterView(RasterView<'a>),
+    Raster(RasterView<'a>),
+}
+
+impl<'a> From<&'a RasterBuffer> for RuntimeValue<'a> {
+    fn from(buf: &'a RasterBuffer) -> Self {
+        Self::Raster(buf.as_view())
+    }
 }

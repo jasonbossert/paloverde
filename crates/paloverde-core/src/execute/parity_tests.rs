@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use proptest::prelude::*;
 
 use crate::bind::bind;
-use crate::compile::{CraneliftBackend, JitBackend};
+use crate::compile::compile_plan;
 use crate::ir::ast::{Expr, ExprKind, lit, raster, var};
 use crate::ir::semantic::{
     DataType, GridSpec, Layout, MathMode, MetadataBinding, RasterOp, ScalarMetadata, ScalarOp,
@@ -31,8 +31,8 @@ fn assert_all_ops_covered(kind: &ExprKind, scalar: &ScalarOp, raster_op: &Raster
     }
     match scalar {
         ScalarOp::ConstF32(_)
-        | ScalarOp::RuntimeScalar { .. }
-        | ScalarOp::MapCellInput(_)
+        | ScalarOp::ScalarInput { .. }
+        | ScalarOp::CellParam(_)
         | ScalarOp::Add(_, _)
         | ScalarOp::Mul(_, _) => {}
     }
@@ -96,50 +96,43 @@ fn arb_f32_finite() -> BoxedStrategy<f32> {
 }
 
 fn arb_dag(finite_only: bool, allow_rasters: bool) -> BoxedStrategy<Expr> {
-    let val_1 = if finite_only {
-        arb_f32_finite()
-    } else {
-        arb_f32_strict()
-    };
-    let val_2 = if finite_only {
-        arb_f32_finite()
-    } else {
-        arb_f32_strict()
+    let val = || {
+        if finite_only {
+            arb_f32_finite()
+        } else {
+            arb_f32_strict()
+        }
     };
 
-    let leaf = if allow_rasters {
-        prop_oneof![
-            val_1.prop_map(StepChoice::Lit),
-            (0usize..2).prop_map(StepChoice::Var),
-            (0usize..2).prop_map(StepChoice::Raster),
-        ]
-        .boxed()
-    } else {
-        prop_oneof![
-            val_1.prop_map(StepChoice::Lit),
-            (0usize..2).prop_map(StepChoice::Var),
-        ]
-        .boxed()
-    };
+    let mut leaf_choices: Vec<BoxedStrategy<StepChoice>> = vec![
+        val().prop_map(StepChoice::Lit).boxed(),
+        (0usize..2).prop_map(StepChoice::Var).boxed(),
+    ];
+    if allow_rasters {
+        leaf_choices.push((0usize..2).prop_map(StepChoice::Raster).boxed());
+    }
+    let leaf = proptest::strategy::Union::new(leaf_choices).boxed();
 
-    let any_step = if allow_rasters {
-        prop_oneof![
-            1 => val_2.prop_map(StepChoice::Lit),
-            1 => (0usize..2).prop_map(StepChoice::Var),
-            1 => (0usize..2).prop_map(StepChoice::Raster),
-            2 => (any::<usize>(), any::<usize>()).prop_map(|(a, b)| StepChoice::Add(a, b)),
-            2 => (any::<usize>(), any::<usize>()).prop_map(|(a, b)| StepChoice::Mul(a, b)),
-        ]
-        .boxed()
-    } else {
-        prop_oneof![
-            1 => val_2.prop_map(StepChoice::Lit),
-            1 => (0usize..2).prop_map(StepChoice::Var),
-            2 => (any::<usize>(), any::<usize>()).prop_map(|(a, b)| StepChoice::Add(a, b)),
-            2 => (any::<usize>(), any::<usize>()).prop_map(|(a, b)| StepChoice::Mul(a, b)),
-        ]
-        .boxed()
-    };
+    let mut step_choices: Vec<(u32, BoxedStrategy<StepChoice>)> = vec![
+        (1, val().prop_map(StepChoice::Lit).boxed()),
+        (1, (0usize..2).prop_map(StepChoice::Var).boxed()),
+        (
+            2,
+            (any::<usize>(), any::<usize>())
+                .prop_map(|(a, b)| StepChoice::Add(a, b))
+                .boxed(),
+        ),
+        (
+            2,
+            (any::<usize>(), any::<usize>())
+                .prop_map(|(a, b)| StepChoice::Mul(a, b))
+                .boxed(),
+        ),
+    ];
+    if allow_rasters {
+        step_choices.push((1, (0usize..2).prop_map(StepChoice::Raster).boxed()));
+    }
+    let any_step = proptest::strategy::Union::new_weighted(step_choices).boxed();
 
     (leaf, prop::collection::vec(any_step, 0..12))
         .prop_map(|(first, rest)| {
@@ -151,47 +144,31 @@ fn arb_dag(finite_only: bool, allow_rasters: bool) -> BoxedStrategy<Expr> {
         .boxed()
 }
 
+fn assert_f32_equal(x: f32, y: f32, strict_bits: bool, ctx: &str) {
+    if x.is_nan() && y.is_nan() {
+        return;
+    }
+    if strict_bits {
+        assert_eq!(x.to_bits(), y.to_bits(), "{ctx}: {x} != {y}");
+    } else {
+        let diff = (x - y).abs();
+        let tol = 1e-4_f32 * x.abs().max(y.abs()).max(1.0);
+        assert!(diff <= tol, "{ctx}: {x} != {y} (diff={diff}, tol={tol})");
+    }
+}
+
 fn assert_eval_equal(a: &EvalResult, b: &EvalResult, strict_bits: bool, ctx: &str) {
     match (a, b) {
         (EvalResult::ScalarF32(x), EvalResult::ScalarF32(y)) => {
-            if strict_bits {
-                if x.is_nan() && y.is_nan() {
-                    return;
-                }
-                assert_eq!(x.to_bits(), y.to_bits(), "{ctx}: scalar {x} != {y}");
-            } else {
-                let diff = (x - y).abs();
-                let tol = 1e-4_f32 * x.abs().max(y.abs()).max(1.0);
-                assert!(
-                    diff <= tol || (x.is_nan() && y.is_nan()),
-                    "{ctx}: scalar {x} != {y} (diff={diff}, tol={tol})"
-                );
-            }
+            assert_f32_equal(*x, *y, strict_bits, ctx);
         }
         (EvalResult::Raster(ra), EvalResult::Raster(rb)) => {
             assert_eq!(ra.grid, rb.grid, "{ctx}: grid mismatch");
             assert_eq!(ra.valid, rb.valid, "{ctx}: valid mask mismatch");
             assert_eq!(ra.values.len(), rb.values.len(), "{ctx}: len mismatch");
             for (idx, (&x, &y)) in ra.values.iter().zip(rb.values.iter()).enumerate() {
-                if !ra.is_valid(idx) {
-                    continue;
-                }
-                if strict_bits {
-                    if x.is_nan() && y.is_nan() {
-                        continue;
-                    }
-                    assert_eq!(
-                        x.to_bits(),
-                        y.to_bits(),
-                        "{ctx}: cell {idx} mismatch ({x} vs {y})"
-                    );
-                } else {
-                    let diff = (x - y).abs();
-                    let tol = 1e-4_f32 * x.abs().max(y.abs()).max(1.0);
-                    assert!(
-                        diff <= tol || (x.is_nan() && y.is_nan()),
-                        "{ctx}: cell {idx} mismatch ({x} vs {y}, diff={diff}, tol={tol})"
-                    );
+                if ra.is_valid(idx) {
+                    assert_f32_equal(x, y, strict_bits, &format!("{ctx}: cell {idx}"));
                 }
             }
         }
@@ -221,8 +198,8 @@ fn run_pipeline_parity(
         ),
     ]);
     let inputs = HashMap::from([
-        ("r0".to_string(), RuntimeValue::Raster(r0)),
-        ("r1".to_string(), RuntimeValue::Raster(r1)),
+        ("r0".to_string(), RuntimeValue::from(r0)),
+        ("r1".to_string(), RuntimeValue::from(r1)),
         ("s0".to_string(), RuntimeValue::ScalarF32(s0)),
         ("s1".to_string(), RuntimeValue::ScalarF32(s1)),
     ]);
@@ -234,7 +211,7 @@ fn run_pipeline_parity(
     let opt_ref_out = eval_reference(&opt_res.graph, &inputs).expect("eval_reference(opt)");
 
     let plan = lower(&opt_res.graph, math_mode).expect("lower");
-    let compiled = CraneliftBackend.compile_plan(&plan).expect("compile");
+    let compiled = compile_plan(&plan).expect("compile");
     let jit_out = execute_compiled(&compiled, &inputs).expect("execute_compiled");
 
     match math_mode {

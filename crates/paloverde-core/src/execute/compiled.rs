@@ -74,15 +74,12 @@ fn resolve_input_views<'a>(
         let BufferRole::Input { name, grid } = role else {
             continue;
         };
-        let view = match inputs.get(name) {
-            Some(RuntimeValue::Raster(buf)) => buf.as_view(),
-            Some(RuntimeValue::RasterView(v)) => *v,
-            _ => {
-                return Err(PaloverdeError::Execution(format!(
-                    "missing or mismatched raster runtime input `{name}`"
-                )));
-            }
+        let Some(RuntimeValue::Raster(view)) = inputs.get(name) else {
+            return Err(PaloverdeError::Execution(format!(
+                "missing or mismatched raster runtime input `{name}`"
+            )));
         };
+        let view = *view;
         if view.grid.layout != grid.layout || view.grid.data_type != grid.data_type {
             return Err(PaloverdeError::Execution(format!(
                 "runtime layout/dtype mismatch for `{name}`: expected {:?}, got {:?}",

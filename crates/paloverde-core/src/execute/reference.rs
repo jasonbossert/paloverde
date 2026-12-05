@@ -45,19 +45,19 @@ impl<'a> ReferenceInterpreter<'a> {
 
         let result = match node {
             GraphNode::Scalar(_) => EvalResult::ScalarF32(self.eval_scalar(id, None)?),
-            GraphNode::Raster(RasterOp::Input { name, grid, .. }) => {
-                let Some(RuntimeValue::Raster(buf)) = self.inputs.get(name) else {
+            GraphNode::Raster(RasterOp::Input { name, grid }) => {
+                let Some(RuntimeValue::Raster(view)) = self.inputs.get(name) else {
                     return Err(PaloverdeError::Execution(format!(
                         "missing or mismatched raster runtime input `{name}`"
                     )));
                 };
-                if buf.grid != *grid {
+                if view.grid != *grid {
                     return Err(PaloverdeError::Execution(format!(
                         "runtime grid mismatch for `{name}`: expected {:?}, got {:?}",
-                        grid, buf.grid
+                        grid, view.grid
                     )));
                 }
-                EvalResult::Raster((*buf).clone())
+                EvalResult::Raster(view.to_buffer())
             }
             GraphNode::Raster(RasterOp::Map {
                 inputs, body, grid, ..
@@ -105,20 +105,20 @@ impl<'a> ReferenceInterpreter<'a> {
 
         match op {
             ScalarOp::ConstF32(v) => Ok(*v),
-            ScalarOp::RuntimeScalar { name, .. } => match self.inputs.get(name) {
+            ScalarOp::ScalarInput { name, .. } => match self.inputs.get(name) {
                 Some(RuntimeValue::ScalarF32(v)) => Ok(*v),
                 _ => Err(PaloverdeError::Execution(format!(
                     "missing or mismatched scalar runtime input `{name}`"
                 ))),
             },
-            ScalarOp::MapCellInput(idx) => {
+            ScalarOp::CellParam(idx) => {
                 let Some(p) = params else {
                     return Err(PaloverdeError::Execution(format!(
-                        "unexpected MapCellInput({idx}) outside RasterOp::Map"
+                        "unexpected CellParam({idx}) outside RasterOp::Map"
                     )));
                 };
                 p.get(*idx).copied().ok_or_else(|| {
-                    PaloverdeError::Execution(format!("MapCellInput({idx}) out of bounds"))
+                    PaloverdeError::Execution(format!("CellParam({idx}) out of bounds"))
                 })
             }
             ScalarOp::Add(lhs, rhs) => {

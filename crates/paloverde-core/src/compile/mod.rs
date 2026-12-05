@@ -30,11 +30,6 @@ pub type RasterKernelFn =
 /// Scalar-only kernel entry point.
 pub type ScalarKernelFn = unsafe extern "C" fn(*const f32) -> f32;
 
-/// Pluggable JIT compilation backend.
-pub trait JitBackend {
-    fn compile_plan(&self, plan: &PhysicalPlan) -> Result<CompiledPlan>;
-}
-
 /// Compiled native code and execution metadata for a `PhysicalPlan`.
 pub struct CompiledPlan {
     module: Option<JITModule>,
@@ -63,69 +58,64 @@ impl Drop for CompiledPlan {
     }
 }
 
-/// Default zero-C++-dependency Cranelift JIT backend (`opt_level = "speed"`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CraneliftBackend;
+/// Compiles a `PhysicalPlan` into native machine code via Cranelift (`opt_level = "speed"`).
+pub fn compile_plan(plan: &PhysicalPlan) -> Result<CompiledPlan> {
+    let builder = JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names())
+        .map_err(|e| PaloverdeError::Compile(format!("cranelift JITBuilder error: {e}")))?;
+    let mut module = JITModule::new(builder);
+    let mut fb_ctx = FunctionBuilderContext::new();
 
-impl JitBackend for CraneliftBackend {
-    fn compile_plan(&self, plan: &PhysicalPlan) -> Result<CompiledPlan> {
-        let builder = JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names())
-            .map_err(|e| PaloverdeError::Compile(format!("cranelift JITBuilder error: {e}")))?;
-        let mut module = JITModule::new(builder);
-        let mut fb_ctx = FunctionBuilderContext::new();
-
-        let mut segment_fn_ids = Vec::with_capacity(plan.segments.len());
-        for (idx, seg) in plan.segments.iter().enumerate() {
-            match seg {
-                Segment::Jit(jit_seg) => {
-                    let func_id =
-                        raster::compile_raster_segment(&mut module, &mut fb_ctx, idx, jit_seg)?;
-                    segment_fn_ids.push(func_id);
-                }
+    let mut segment_fn_ids = Vec::with_capacity(plan.segments.len());
+    for (idx, seg) in plan.segments.iter().enumerate() {
+        match seg {
+            Segment::Jit(jit_seg) => {
+                let func_id =
+                    raster::compile_raster_segment(&mut module, &mut fb_ctx, idx, jit_seg)?;
+                segment_fn_ids.push(func_id);
             }
         }
-
-        let scalar_fn_id = match &plan.output {
-            OutputTarget::Scalar {
-                scalar_inputs,
-                ops,
-                result_op,
-            } => Some(scalar::compile_scalar_kernel(
-                &mut module,
-                &mut fb_ctx,
-                scalar_inputs.len(),
-                ops,
-                *result_op,
-            )?),
-            OutputTarget::Raster(_) => None,
-        };
-
-        module
-            .finalize_definitions()
-            .map_err(|e| PaloverdeError::Compile(format!("cranelift finalize error: {e}")))?;
-
-        let segment_fns = segment_fn_ids
-            .into_iter()
-            // SAFETY: `id` was compiled in `module` with signature `RasterKernelFn`
-            // (`extern "C" fn(...)`) and `finalize_definitions()` succeeded, so the
-            // pointer refers to valid executable code with matching ABI for `module`'s lifetime.
-            .map(|id| unsafe {
-                std::mem::transmute::<*const u8, RasterKernelFn>(module.get_finalized_function(id))
-            })
-            .collect();
-
-        // SAFETY: `id` was compiled in `module` with signature `ScalarKernelFn`
-        // (`extern "C" fn(*const f32) -> f32`) and `finalize_definitions()` succeeded,
-        // so the pointer refers to valid executable code with matching ABI for `module`'s lifetime.
-        let scalar_fn = scalar_fn_id.map(|id| unsafe {
-            std::mem::transmute::<*const u8, ScalarKernelFn>(module.get_finalized_function(id))
-        });
-
-        Ok(CompiledPlan {
-            module: Some(module),
-            plan: plan.clone(),
-            segment_fns,
-            scalar_fn,
-        })
     }
+
+    let scalar_fn_id = match &plan.output {
+        OutputTarget::Scalar {
+            scalar_inputs,
+            ops,
+            result_op,
+        } => Some(scalar::compile_scalar_kernel(
+            &mut module,
+            &mut fb_ctx,
+            scalar_inputs.len(),
+            ops,
+            *result_op,
+        )?),
+        OutputTarget::Raster(_) => None,
+    };
+
+    module
+        .finalize_definitions()
+        .map_err(|e| PaloverdeError::Compile(format!("cranelift finalize error: {e}")))?;
+
+    let segment_fns = segment_fn_ids
+        .into_iter()
+        // SAFETY: `id` was compiled in `module` with signature `RasterKernelFn`
+        // (`extern "C" fn(...)`) and `finalize_definitions()` succeeded, so the
+        // pointer refers to valid executable code with matching ABI for `module`'s lifetime.
+        .map(|id| unsafe {
+            std::mem::transmute::<*const u8, RasterKernelFn>(module.get_finalized_function(id))
+        })
+        .collect();
+
+    // SAFETY: `id` was compiled in `module` with signature `ScalarKernelFn`
+    // (`extern "C" fn(*const f32) -> f32`) and `finalize_definitions()` succeeded,
+    // so the pointer refers to valid executable code with matching ABI for `module`'s lifetime.
+    let scalar_fn = scalar_fn_id.map(|id| unsafe {
+        std::mem::transmute::<*const u8, ScalarKernelFn>(module.get_finalized_function(id))
+    });
+
+    Ok(CompiledPlan {
+        module: Some(module),
+        plan: plan.clone(),
+        segment_fns,
+        scalar_fn,
+    })
 }

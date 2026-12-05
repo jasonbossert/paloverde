@@ -76,8 +76,7 @@ fn combine_input_masks(
     let mut all_valid = one_i8;
 
     for (buf, &row_base) in in_bufs.iter().zip(in_row_bases) {
-        let has_mask = buf.has_valid_mask(cx);
-        all_valid = cx.if_else_val(has_mask, types::I8, all_valid, |cx| {
+        all_valid = cx.if_else_val(buf.has_mask, types::I8, all_valid, |cx| {
             let v_byte = buf.load_valid_byte(cx, row_base, col);
             let is_nz = cx.bcx.ins().icmp(IntCC::NotEqual, v_byte, zero_i8);
             let mask_bit = cx.bcx.ins().select(is_nz, one_i8, zero_i8);
@@ -105,8 +104,7 @@ fn store_masked_outputs(
         let masked_val = cx.bcx.ins().select(is_valid_bool, ssa[out_ssa], zero_f32);
         out_bufs[m].store_f32(cx, out_row_bases[m], col, masked_val);
 
-        let has_out_mask = out_bufs[m].has_valid_mask(cx);
-        cx.if_then(has_out_mask, |cx| {
+        cx.if_then(out_bufs[m].has_mask, |cx| {
             out_bufs[m].store_valid_byte(cx, out_row_bases[m], col, all_valid);
             Ok(())
         })?;
