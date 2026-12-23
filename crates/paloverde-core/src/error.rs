@@ -8,6 +8,25 @@ use crate::ir::semantic::{DataType, GridSpec, NodeId};
 
 pub type Result<T> = std::result::Result<T, PaloverdeError>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSpan {
+    file: &'static str, 
+    line: u32, 
+    col: u32
+}
+
+impl SourceSpan {
+    #[track_caller]
+    pub fn caller() -> Self {
+        let loc = std::panic::Location::caller();
+        Self {
+            file: loc.file(),
+            line: loc.line(),
+            col: loc.column(),
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum PaloverdeError {
     #[error("validation failed: {0}")]
@@ -27,7 +46,20 @@ pub enum PaloverdeError {
 }
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
-pub enum ValidationError {
+#[error("{kind}")]
+pub struct ValidationError {
+    pub kind: ValidationErrorKind,
+    pub span: Option<SourceSpan>,
+}
+
+impl ValidationError {
+    pub fn new(kind: ValidationErrorKind) -> Self {
+        Self { kind, span: None }
+    }
+}
+
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum ValidationErrorKind {
     #[error("unbound symbol `{0}`")]
     UnboundSymbol(String),
 

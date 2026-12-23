@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use crate::error::{Result, ValidationError, ValidationReport};
+use crate::error::{Result, ValidationError, ValidationErrorKind, ValidationReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Layout {
@@ -199,14 +199,14 @@ impl Graph {
     pub fn validate(&self) -> Result<NodeId> {
         let Some(root) = self.root else {
             return Err(ValidationReport {
-                errors: vec![(NodeId(0), ValidationError::EmptyGraph)],
+                errors: vec![(NodeId(0), ValidationError::new(ValidationErrorKind::EmptyGraph))],
             }
             .into());
         };
 
         if root.0 >= self.nodes.len() {
             return Err(ValidationReport {
-                errors: vec![(root, ValidationError::InvalidNode(root))],
+                errors: vec![(root, ValidationError::new(ValidationErrorKind::InvalidNode(root)))],
             }
             .into());
         }

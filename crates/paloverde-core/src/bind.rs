@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::error::ValidationError;
+use crate::error::{ValidationError, ValidationErrorKind};
 use crate::ir::ast::{Expr, ExprKind};
 use crate::ir::semantic::{
     Graph, GraphNode, GridSpec, MetadataBinding, NodeId, RasterOp, ScalarOp,
@@ -83,13 +83,17 @@ impl<'a> Binder<'a> {
                 dtype: meta.data_type,
             }),
             Some(MetadataBinding::Grid(_)) => {
-                self.record_placeholder_error(ValidationError::KindMismatch {
-                    name: name.to_string(),
-                    expected: "scalar",
-                    found: "grid",
-                })
+                self.record_placeholder_error(ValidationError::new(
+                    ValidationErrorKind::KindMismatch {
+                        name: name.to_string(),
+                        expected: "scalar",
+                        found: "grid",
+                    })
+                )
             }
-            None => self.record_placeholder_error(ValidationError::UnboundSymbol(name.to_string())),
+            None => self.record_placeholder_error(ValidationError::new(
+                ValidationErrorKind::UnboundSymbol(name.to_string()))
+            ),
         }
     }
 
@@ -123,13 +127,17 @@ impl<'a> Binder<'a> {
                 id
             }
             Some(MetadataBinding::Scalar(_)) => {
-                self.record_placeholder_error(ValidationError::KindMismatch {
-                    name: name.to_string(),
-                    expected: "grid",
-                    found: "scalar",
-                })
+                self.record_placeholder_error(ValidationError::new(
+                    ValidationErrorKind::KindMismatch {
+                        name: name.to_string(),
+                        expected: "grid",
+                        found: "scalar",
+                    })
+                )
             }
-            None => self.record_placeholder_error(ValidationError::UnboundSymbol(name.to_string())),
+            None => self.record_placeholder_error(ValidationError::new(
+                ValidationErrorKind::UnboundSymbol(name.to_string()))
+            ),
         }
     }
 
@@ -154,10 +162,12 @@ impl<'a> Binder<'a> {
                 if l_grid != r_grid {
                     self.graph.record_error(
                         out_id,
-                        ValidationError::GridMismatch {
-                            left: l_grid,
-                            right: r_grid,
-                        },
+                        ValidationError::new(
+                            ValidationErrorKind::GridMismatch {
+                                left: l_grid,
+                                right: r_grid,
+                            },
+                        )
                     );
                 }
                 out_id
@@ -213,8 +223,8 @@ mod tests {
             PaloverdeError::Validation(report) => {
                 assert_eq!(report.errors.len(), 1);
                 assert!(matches!(
-                    report.errors[0].1,
-                    ValidationError::GridMismatch { .. }
+                    report.errors[0].1.kind,
+                    ValidationErrorKind::GridMismatch { .. }
                 ));
             }
             other => panic!("unexpected error: {other:?}"),
@@ -225,8 +235,8 @@ mod tests {
         match err {
             PaloverdeError::Validation(report) => {
                 assert!(matches!(
-                    report.errors[0].1,
-                    ValidationError::UnboundSymbol(ref s) if s == "missing"
+                    report.errors[0].1.kind,
+                    ValidationErrorKind::UnboundSymbol(ref s) if s == "missing"
                 ));
             }
             other => panic!("unexpected error: {other:?}"),
