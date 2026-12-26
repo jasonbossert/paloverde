@@ -8,6 +8,31 @@ use crate::ir::semantic::{DataType, GridSpec, NodeId};
 
 pub type Result<T> = std::result::Result<T, PaloverdeError>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSpan {
+    pub file: &'static str,
+    pub line: u32,
+    pub col: u32,
+}
+
+impl SourceSpan {
+    #[track_caller]
+    pub fn caller() -> Self {
+        let loc = std::panic::Location::caller();
+        Self {
+            file: loc.file(),
+            line: loc.line(),
+            col: loc.column(),
+        }
+    }
+}
+
+impl fmt::Display for SourceSpan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}:{}", self.file, self.line, self.col)
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum PaloverdeError {
     #[error("validation failed: {0}")]
@@ -26,8 +51,31 @@ pub enum PaloverdeError {
     Execution(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationError {
+    pub kind: ValidationErrorKind,
+    pub span: Option<SourceSpan>,
+}
+
+impl ValidationError {
+    pub fn new(kind: ValidationErrorKind) -> Self {
+        Self { kind, span: None }
+    }
+}
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.span {
+            Some(span) => write!(f, "{} (at {span})", self.kind),
+            None => write!(f, "{}", self.kind),
+        }
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
-pub enum ValidationError {
+pub enum ValidationErrorKind {
     #[error("unbound symbol `{0}`")]
     UnboundSymbol(String),
 

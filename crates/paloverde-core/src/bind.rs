@@ -3,33 +3,29 @@
 
 use std::collections::HashMap;
 
-use crate::error::ValidationError;
+use crate::error::{SourceSpan, ValidationError, ValidationErrorKind};
 use crate::ir::ast::{Expr, ExprKind};
 use crate::ir::semantic::{
     Graph, GraphNode, GridSpec, MetadataBinding, NodeId, RasterOp, ScalarOp,
 };
+use crate::raster::DataSource;
 
 /// Binds an `Expr` DAG against named metadata bindings, producing a `Graph`
 /// with `root` set and any type/grid/binding issues recorded in `deferred_errors`.
 ///
 /// Call `graph.validate()` before optimization or execution.
 pub fn bind(expr: &Expr, bindings: &HashMap<String, MetadataBinding>) -> Graph {
-    let mut binder = Binder {
-        bindings,
-        graph: Graph::new(),
-        memo: HashMap::new(),
-        raster_inputs: HashMap::new(),
-    };
-    let root = binder.bind_expr(expr);
-    binder.graph.root = Some(root);
-    binder.graph
+    bind_with_sources(expr, bindings).0
 }
 
-struct Binder<'a> {
-    bindings: &'a HashMap<String, MetadataBinding>,
-    graph: Graph,
-    memo: HashMap<usize, NodeId>,
-    raster_inputs: HashMap<String, NodeId>,
+pub fn bind_with_sources(
+    expr: &Expr,
+    bindings: &HashMap<String, MetadataBinding>,
+) -> (Graph, Vec<DataSource>) {
+    let mut binder = Binder::from_bindings(bindings);
+    let root = binder.bind_expr(expr);
+    binder.graph.root = Some(root);
+    (binder.graph, binder.bound_sources)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,9 +34,31 @@ enum BinOp {
     Mul,
 }
 
+struct Binder<'a> {
+    bindings: &'a HashMap<String, MetadataBinding>,
+    graph: Graph,
+    memo: HashMap<usize, NodeId>,
+    symbolic_inputs: HashMap<String, NodeId>,
+    bound_inputs: HashMap<usize, NodeId>,
+    bound_sources: Vec<DataSource>,
+}
+
+impl<'a> Binder<'a> {
+    fn from_bindings(bindings: &'a HashMap<String, MetadataBinding>) -> Self {
+        Self {
+            bindings,
+            graph: Graph::new(),
+            memo: HashMap::new(),
+            symbolic_inputs: HashMap::new(),
+            bound_inputs: HashMap::new(),
+            bound_sources: Vec::new(),
+        }
+    }
+}
+
 impl<'a> Binder<'a> {
     fn bind_expr(&mut self, expr: &Expr) -> NodeId {
-        let key = expr.ptr_id();
+        let key = expr.source_id();
         if let Some(&id) = self.memo.get(&key) {
             return id;
         }
@@ -48,9 +66,10 @@ impl<'a> Binder<'a> {
         let id = match expr.kind() {
             ExprKind::ConstF32(v) => self.graph.push_scalar(ScalarOp::ConstF32(*v)),
             ExprKind::Var(name) => self.bind_var(name),
-            ExprKind::Raster(name) => self.bind_raster(name),
-            ExprKind::Add(lhs, rhs) => self.bind_binop(BinOp::Add, lhs, rhs),
-            ExprKind::Mul(lhs, rhs) => self.bind_binop(BinOp::Mul, lhs, rhs),
+            ExprKind::Raster(name) => self.bind_symbolic_raster(name),
+            ExprKind::BoundRaster(data_source) => self.bind_bound_raster(data_source),
+            ExprKind::Add(lhs, rhs) => self.bind_binop(BinOp::Add, lhs, rhs, expr.span()),
+            ExprKind::Mul(lhs, rhs) => self.bind_binop(BinOp::Mul, lhs, rhs, expr.span()),
         };
 
         self.memo.insert(key, id);
@@ -69,19 +88,37 @@ impl<'a> Binder<'a> {
                 name: name.to_string(),
                 dtype: meta.data_type,
             }),
-            Some(MetadataBinding::Grid(_)) => {
-                self.record_placeholder_error(ValidationError::KindMismatch {
+            Some(MetadataBinding::Grid(_)) => self.record_placeholder_error(ValidationError::new(
+                ValidationErrorKind::KindMismatch {
                     name: name.to_string(),
                     expected: "scalar",
                     found: "grid",
-                })
-            }
-            None => self.record_placeholder_error(ValidationError::UnboundSymbol(name.to_string())),
+                },
+            )),
+            None => self.record_placeholder_error(ValidationError::new(
+                ValidationErrorKind::UnboundSymbol(name.to_string()),
+            )),
         }
     }
 
-    fn bind_raster(&mut self, name: &str) -> NodeId {
-        if let Some(&id) = self.raster_inputs.get(name) {
+    fn bind_bound_raster(&mut self, data_source: &DataSource) -> NodeId {
+        let key = data_source.source_id();
+        if let Some(&id) = self.bound_inputs.get(&key) {
+            return id;
+        }
+
+        let name = format!("__src_{}", self.bound_sources.len());
+        let id = self.graph.push_raster(RasterOp::Input {
+            name: name.clone(),
+            grid: data_source.grid(),
+        });
+        self.bound_inputs.insert(key, id);
+        self.bound_sources.push(data_source.clone());
+        id
+    }
+
+    fn bind_symbolic_raster(&mut self, name: &str) -> NodeId {
+        if let Some(&id) = self.symbolic_inputs.get(name) {
             return id;
         }
         match self.bindings.get(name) {
@@ -90,21 +127,29 @@ impl<'a> Binder<'a> {
                     name: name.to_string(),
                     grid: *grid,
                 });
-                self.raster_inputs.insert(name.to_string(), id);
+                self.symbolic_inputs.insert(name.to_string(), id);
                 id
             }
-            Some(MetadataBinding::Scalar(_)) => {
-                self.record_placeholder_error(ValidationError::KindMismatch {
+            Some(MetadataBinding::Scalar(_)) => self.record_placeholder_error(
+                ValidationError::new(ValidationErrorKind::KindMismatch {
                     name: name.to_string(),
                     expected: "grid",
                     found: "scalar",
-                })
-            }
-            None => self.record_placeholder_error(ValidationError::UnboundSymbol(name.to_string())),
+                }),
+            ),
+            None => self.record_placeholder_error(ValidationError::new(
+                ValidationErrorKind::UnboundSymbol(name.to_string()),
+            )),
         }
     }
 
-    fn bind_binop(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> NodeId {
+    fn bind_binop(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Option<&SourceSpan>,
+    ) -> NodeId {
         let lhs_id = self.bind_expr(lhs);
         let rhs_id = self.bind_expr(rhs);
 
@@ -125,9 +170,12 @@ impl<'a> Binder<'a> {
                 if l_grid != r_grid {
                     self.graph.record_error(
                         out_id,
-                        ValidationError::GridMismatch {
-                            left: l_grid,
-                            right: r_grid,
+                        ValidationError {
+                            kind: ValidationErrorKind::GridMismatch {
+                                left: l_grid,
+                                right: r_grid,
+                            },
+                            span: span.cloned(),
                         },
                     );
                 }
@@ -184,8 +232,8 @@ mod tests {
             PaloverdeError::Validation(report) => {
                 assert_eq!(report.errors.len(), 1);
                 assert!(matches!(
-                    report.errors[0].1,
-                    ValidationError::GridMismatch { .. }
+                    report.errors[0].1.kind,
+                    ValidationErrorKind::GridMismatch { .. }
                 ));
             }
             other => panic!("unexpected error: {other:?}"),
@@ -196,8 +244,8 @@ mod tests {
         match err {
             PaloverdeError::Validation(report) => {
                 assert!(matches!(
-                    report.errors[0].1,
-                    ValidationError::UnboundSymbol(ref s) if s == "missing"
+                    report.errors[0].1.kind,
+                    ValidationErrorKind::UnboundSymbol(ref s) if s == "missing"
                 ));
             }
             other => panic!("unexpected error: {other:?}"),

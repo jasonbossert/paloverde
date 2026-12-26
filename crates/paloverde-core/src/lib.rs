@@ -12,8 +12,10 @@
 
 pub mod bind;
 pub mod compile;
+pub mod config;
 pub mod error;
 pub mod execute;
+pub mod handle;
 pub mod ir;
 pub mod lower;
 pub mod optimize;

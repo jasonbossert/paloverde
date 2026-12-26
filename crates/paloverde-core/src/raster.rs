@@ -1,7 +1,47 @@
 //! Runtime raster buffers, zero-copy views, and input values.
 
+use std::sync::Arc;
+
 use crate::error::{PaloverdeError, Result};
 use crate::ir::semantic::{DataType, GridSpec, Layout};
+
+pub trait RasterBacking: Send + Sync + std::fmt::Debug {
+    fn grid(&self) -> GridSpec;
+    fn as_view(&self) -> RasterView<'_>;
+}
+
+#[derive(Debug, Clone)]
+pub enum DataSource {
+    Owned(Arc<RasterBuffer>),
+    External(Arc<dyn RasterBacking>),
+}
+
+impl DataSource {
+    pub(crate) fn source_id(&self) -> usize {
+        match self {
+            DataSource::Owned(d) => Arc::as_ptr(d) as *const () as usize,
+            DataSource::External(d) => Arc::as_ptr(d) as *const () as usize,
+        }
+    }
+
+    // Convenience method to have the same API as RasterBacking, but does not
+    // impl RasterBacking to prevent nested weirdness
+    pub fn grid(&self) -> GridSpec {
+        match self {
+            DataSource::Owned(buf) => buf.grid,
+            DataSource::External(backing) => backing.grid(),
+        }
+    }
+
+    // Convenience method to have the same API as RasterBacking, but does not
+    // impl RasterBacking to prevent nested weirdness
+    pub fn as_view(&self) -> RasterView<'_> {
+        match self {
+            DataSource::Owned(buf) => buf.as_view(),
+            DataSource::External(backing) => backing.as_view(),
+        }
+    }
+}
 
 /// A 2D raster buffer with explicit numeric values and an optional validity mask.
 ///

@@ -1,7 +1,10 @@
 //! AST frontend definition.
 
 use std::ops::{Add, Mul};
-use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::error::SourceSpan;
+use crate::raster::DataSource;
 
 /// Variable construction helper for a runtime scalar input.
 pub fn var(name: impl Into<String>) -> Expr {
@@ -24,7 +27,13 @@ pub fn lit(value: f32) -> Expr {
 /// (e.g. `let x = a + b; x.clone() * x`), so downstream binding and `egglog`
 /// lowering can emit `(let ...)` bindings rather than duplicating subtrees.
 #[derive(Debug, Clone)]
-pub struct Expr(Rc<ExprKind>);
+struct ExprNode {
+    kind: ExprKind,
+    span: Option<SourceSpan>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr(Arc<ExprNode>);
 
 /// Core expression node.
 #[derive(Debug, Clone)]
@@ -32,22 +41,46 @@ pub enum ExprKind {
     ConstF32(f32),
     Var(String),
     Raster(String),
+    BoundRaster(DataSource),
     Add(Expr, Expr),
     Mul(Expr, Expr),
 }
 
 impl Expr {
     pub fn new(kind: ExprKind) -> Self {
-        Self(Rc::new(kind))
+        Self(Arc::new(ExprNode { kind, span: None }))
+    }
+
+    pub fn new_with_span(kind: ExprKind, span: SourceSpan) -> Self {
+        Self(Arc::new(ExprNode {
+            kind,
+            span: Some(span),
+        }))
+    }
+
+    pub fn with_span(mut self, span: SourceSpan) -> Self {
+        if let Some(node) = Arc::get_mut(&mut self.0) {
+            node.span = Some(span);
+        } else {
+            self.0 = Arc::new(ExprNode {
+                kind: self.0.kind.clone(),
+                span: Some(span),
+            });
+        }
+        self
     }
 
     pub fn kind(&self) -> &ExprKind {
-        &self.0
+        &self.0.kind
+    }
+
+    pub fn span(&self) -> Option<&SourceSpan> {
+        self.0.span.as_ref()
     }
 
     /// Stable pointer identity for DAG deduplication during binding.
-    pub fn ptr_id(&self) -> usize {
-        Rc::as_ptr(&self.0) as usize
+    pub fn source_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
     }
 }
 
