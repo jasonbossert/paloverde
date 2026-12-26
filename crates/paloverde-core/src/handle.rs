@@ -148,6 +148,15 @@ impl Raster {
         self.materialized.as_deref()
     }
     
+    pub fn validate(&self) -> std::result::Result<(), ValidationReport> {
+        let (graph, _) = bind_with_sources(&self.expr, &HashMap::new());
+        match graph.validate() {
+            Ok(_) => Ok(()),
+            Err(PaloverdeError::Validation(report)) => Err(report),
+            Err(other) => unreachable!("graph.validate() only returns Validation: {other:?}"),
+        }
+    }
+
     pub fn compute(&self) -> Result<Raster> {
         if let Some(err) = &self.error {
             return Err(PaloverdeError::Validation(ValidationReport {
@@ -183,7 +192,7 @@ impl Raster {
             check_grid_compatible(self.grid, rhs.grid).map(Arc::new)
         };
         
-        let expr = op(self.expr.clone(), rhs.expr.clone());
+        let expr = op(self.expr.clone(), rhs.expr.clone()).with_span(SourceSpan::caller());
 
         Raster {
             expr,
@@ -535,5 +544,32 @@ mod tests {
             }
             other => panic!("expected validation error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn validate_collects_multiple_independent_errors_and_skips_dead_branches() {
+        let a = Raster::from_slice(&[0.0; 4], (2, 2)).unwrap();
+        let b = Raster::from_slice(&[0.0; 6], (3, 2)).unwrap();
+        let c = Raster::from_slice(&[0.0; 4], (2, 2)).unwrap();
+        let d = Raster::from_slice(&[0.0; 6], (3, 2)).unwrap();
+
+        let _dead = &a + &b;
+
+        let line1 = line!() + 1;
+        let left = &a + &b;
+        let line2 = line!() + 1;
+        let right = &c + &d;
+        let combined = &left + &right;
+
+        let report = combined.validate().unwrap_err();
+        assert_eq!(report.errors.len(), 2);
+
+        let lines: Vec<u32> = report
+            .errors
+            .iter()
+            .map(|(_, err)| err.span.as_ref().expect("expected SourceSpan").line)
+            .collect();
+        assert!(lines.contains(&line1), "missing line1 ({line1}) in {lines:?}");
+        assert!(lines.contains(&line2), "missing line2 ({line2}) in {lines:?}");
     }
 }

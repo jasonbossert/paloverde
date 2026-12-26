@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::error::{ValidationError, ValidationErrorKind};
+use crate::error::{SourceSpan, ValidationError, ValidationErrorKind};
 use crate::ir::ast::{Expr, ExprKind};
 use crate::ir::semantic::{
     Graph, GraphNode, GridSpec, MetadataBinding, NodeId, RasterOp, ScalarOp,
@@ -69,8 +69,8 @@ impl<'a> Binder<'a> {
             ExprKind::Var(name) => self.bind_var(name),
             ExprKind::Raster(name) => self.bind_symbolic_raster(name),
             ExprKind::BoundRaster(data_source) => self.bind_bound_raster(data_source),
-            ExprKind::Add(lhs, rhs) => self.bind_binop(BinOp::Add, lhs, rhs),
-            ExprKind::Mul(lhs, rhs) => self.bind_binop(BinOp::Mul, lhs, rhs),
+            ExprKind::Add(lhs, rhs) => self.bind_binop(BinOp::Add, lhs, rhs, expr.span()),
+            ExprKind::Mul(lhs, rhs) => self.bind_binop(BinOp::Mul, lhs, rhs, expr.span()),
         };
 
         self.memo.insert(key, id);
@@ -148,7 +148,13 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn bind_binop(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> NodeId {
+    fn bind_binop(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Option<&SourceSpan>,
+    ) -> NodeId {
         let lhs_id = self.bind_expr(lhs);
         let rhs_id = self.bind_expr(rhs);
 
@@ -169,12 +175,13 @@ impl<'a> Binder<'a> {
                 if l_grid != r_grid {
                     self.graph.record_error(
                         out_id,
-                        ValidationError::new(
-                            ValidationErrorKind::GridMismatch {
+                        ValidationError {
+                            kind: ValidationErrorKind::GridMismatch {
                                 left: l_grid,
                                 right: r_grid,
                             },
-                        )
+                            span: span.cloned(),
+                        },
                     );
                 }
                 out_id
