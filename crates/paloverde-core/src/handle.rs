@@ -10,9 +10,10 @@ use std::{
 use crate::{
     bind::bind_with_sources,
     compile::compile_plan,
-    error::{PaloverdeError, ValidationError, ValidationErrorKind, SourceSpan, ValidationReport, Result}, 
+    config::{BuildConfig, ExecConfig},
+    error::{PaloverdeError, ValidationError, ValidationErrorKind, SourceSpan, ValidationReport, Result},
     execute::{EvalResult, execute_compiled},
-    ir::{ast::{Expr, ExprKind}, semantic::{MathMode, NodeId, GridSpec, Layout, DataType}},
+    ir::{ast::{Expr, ExprKind}, semantic::{NodeId, GridSpec, Layout, DataType}},
     lower::lower,
     optimize::{OptBudget, optimize},
     raster::{RasterBuffer, DataSource, RuntimeValue}
@@ -158,6 +159,18 @@ impl Raster {
     }
 
     pub fn compute(&self) -> Result<Raster> {
+        self.compute_with(&ExecConfig::default())
+    }
+
+    pub fn compute_with(&self, exec_cfg: &ExecConfig) -> Result<Raster> {
+        self.compute_with_config(&BuildConfig::default(), exec_cfg)
+    }
+
+    pub fn compute_with_config(
+        &self,
+        build_cfg: &BuildConfig,
+        exec_cfg: &ExecConfig,
+    ) -> Result<Raster> {
         if let Some(err) = &self.error {
             return Err(PaloverdeError::Validation(ValidationReport {
                 errors: vec![(NodeId(0), (**err).clone())],
@@ -167,7 +180,7 @@ impl Raster {
             return Ok(self.clone());
         }
 
-        match eval_expr(&self.expr)? {
+        match eval_expr(&self.expr, build_cfg, exec_cfg)? {
             EvalResult::Raster(buf) => Ok(Raster::from_buffer(buf)),
             EvalResult::ScalarF32(_) => Err(PaloverdeError::Execution(
                 "expected raster output from Raster::compute()".to_string(),
@@ -297,7 +310,7 @@ impl Scalar {
             return Ok(Some(*v));
         }
 
-        match eval_expr(&self.expr)? {
+        match eval_expr(&self.expr, &BuildConfig::default(), &ExecConfig::default())? {
             EvalResult::ScalarF32(v) => Ok(Some(v)),
             EvalResult::Raster(_) => Err(PaloverdeError::Execution(
                 "expected scalar output from Scalar::item()".to_string(),
@@ -444,11 +457,12 @@ pub struct GridSchema {
 }
 
 
-fn eval_expr(expr: &Expr) -> Result<EvalResult> {
+fn eval_expr(expr: &Expr, build_cfg: &BuildConfig, exec_cfg: &ExecConfig) -> Result<EvalResult> {
+    let _ = exec_cfg;
     let (graph, bound_sources) = bind_with_sources(expr, &HashMap::new());
     graph.validate()?;
 
-    let math_mode = MathMode::default();
+    let math_mode = build_cfg.math_mode;
     let opt = optimize(&graph, math_mode, OptBudget::default())?;
     let plan = lower(&opt.graph, math_mode)?;
     let compiled = compile_plan(&plan)?;
@@ -571,5 +585,39 @@ mod tests {
             .collect();
         assert!(lines.contains(&line1), "missing line1 ({line1}) in {lines:?}");
         assert!(lines.contains(&line2), "missing line2 ({line2}) in {lines:?}");
+    }
+
+    #[test]
+    fn exec_config_default_and_build_config_math_mode() -> Result<()> {
+        use crate::ir::semantic::MathMode;
+
+        let exec_cfg = ExecConfig::default();
+        assert_eq!(exec_cfg.tile_size, (64, 64));
+        assert_eq!(exec_cfg.threads, None);
+        assert_eq!(exec_cfg.memory_limit, None);
+
+        let dem = Raster::from_slice(&[1.0, 2.0, 3.0, 4.0], (2, 2))?;
+        let expr = &dem * 2.0;
+
+        let strict_out = expr.compute_with_config(
+            &BuildConfig {
+                math_mode: MathMode::Strict,
+            },
+            &exec_cfg,
+        )?;
+        let fast_out = expr.compute_with_config(
+            &BuildConfig {
+                math_mode: MathMode::Fast,
+            },
+            &ExecConfig {
+                tile_size: (32, 32),
+                threads: Some(2),
+                memory_limit: None,
+            },
+        )?;
+
+        assert_eq!(strict_out.as_buffer().unwrap().values, vec![2.0, 4.0, 6.0, 8.0]);
+        assert_eq!(fast_out.as_buffer().unwrap().values, vec![2.0, 4.0, 6.0, 8.0]);
+        Ok(())
     }
 }
