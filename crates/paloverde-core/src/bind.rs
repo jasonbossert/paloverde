@@ -15,10 +15,17 @@ use crate::raster::DataSource;
 ///
 /// Call `graph.validate()` before optimization or execution.
 pub fn bind(expr: &Expr, bindings: &HashMap<String, MetadataBinding>) -> Graph {
+    bind_with_sources(expr, bindings).0
+}
+
+pub fn bind_with_sources(
+    expr: &Expr,
+    bindings: &HashMap<String, MetadataBinding>,
+) -> (Graph, Vec<DataSource>) {
     let mut binder = Binder::from_bindings(bindings);
     let root = binder.bind_expr(expr);
     binder.graph.root = Some(root);
-    binder.graph
+    (binder.graph, binder.bound_sources)
 }
 
 #[derive(Debug, Clone, Copy)]
