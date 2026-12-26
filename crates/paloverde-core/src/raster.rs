@@ -8,12 +8,12 @@ use crate::ir::semantic::{DataType, GridSpec, Layout};
 pub trait RasterBacking: Send + Sync + std::fmt::Debug {
     fn grid(&self) -> GridSpec;
     fn as_view(&self) -> RasterView<'_>;
-} 
+}
 
 #[derive(Debug, Clone)]
 pub enum DataSource {
     Owned(Arc<RasterBuffer>),
-    External(Arc<dyn RasterBacking>)
+    External(Arc<dyn RasterBacking>),
 }
 
 impl DataSource {
@@ -25,7 +25,7 @@ impl DataSource {
     }
 
     // Convenience method to have the same API as RasterBacking, but does not
-    // impl RasterBacking to prevent nested weirdness 
+    // impl RasterBacking to prevent nested weirdness
     pub fn grid(&self) -> GridSpec {
         match self {
             DataSource::Owned(buf) => buf.grid,
@@ -42,7 +42,6 @@ impl DataSource {
         }
     }
 }
-
 
 /// A 2D raster buffer with explicit numeric values and an optional validity mask.
 ///

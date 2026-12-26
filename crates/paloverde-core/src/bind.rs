@@ -34,14 +34,13 @@ enum BinOp {
     Mul,
 }
 
-
 struct Binder<'a> {
     bindings: &'a HashMap<String, MetadataBinding>,
     graph: Graph,
     memo: HashMap<usize, NodeId>,
     symbolic_inputs: HashMap<String, NodeId>,
     bound_inputs: HashMap<usize, NodeId>,
-    bound_sources: Vec<DataSource>
+    bound_sources: Vec<DataSource>,
 }
 
 impl<'a> Binder<'a> {
@@ -52,7 +51,7 @@ impl<'a> Binder<'a> {
             memo: HashMap::new(),
             symbolic_inputs: HashMap::new(),
             bound_inputs: HashMap::new(),
-            bound_sources: Vec::new()
+            bound_sources: Vec::new(),
         }
     }
 }
@@ -89,18 +88,16 @@ impl<'a> Binder<'a> {
                 name: name.to_string(),
                 dtype: meta.data_type,
             }),
-            Some(MetadataBinding::Grid(_)) => {
-                self.record_placeholder_error(ValidationError::new(
-                    ValidationErrorKind::KindMismatch {
-                        name: name.to_string(),
-                        expected: "scalar",
-                        found: "grid",
-                    })
-                )
-            }
+            Some(MetadataBinding::Grid(_)) => self.record_placeholder_error(ValidationError::new(
+                ValidationErrorKind::KindMismatch {
+                    name: name.to_string(),
+                    expected: "scalar",
+                    found: "grid",
+                },
+            )),
             None => self.record_placeholder_error(ValidationError::new(
-                ValidationErrorKind::UnboundSymbol(name.to_string()))
-            ),
+                ValidationErrorKind::UnboundSymbol(name.to_string()),
+            )),
         }
     }
 
@@ -109,7 +106,7 @@ impl<'a> Binder<'a> {
         if let Some(&id) = self.bound_inputs.get(&key) {
             return id;
         }
-        
+
         let name = format!("__src_{}", self.bound_sources.len());
         let id = self.graph.push_raster(RasterOp::Input {
             name: name.clone(),
@@ -133,18 +130,16 @@ impl<'a> Binder<'a> {
                 self.symbolic_inputs.insert(name.to_string(), id);
                 id
             }
-            Some(MetadataBinding::Scalar(_)) => {
-                self.record_placeholder_error(ValidationError::new(
-                    ValidationErrorKind::KindMismatch {
-                        name: name.to_string(),
-                        expected: "grid",
-                        found: "scalar",
-                    })
-                )
-            }
-            None => self.record_placeholder_error(ValidationError::new(
-                ValidationErrorKind::UnboundSymbol(name.to_string()))
+            Some(MetadataBinding::Scalar(_)) => self.record_placeholder_error(
+                ValidationError::new(ValidationErrorKind::KindMismatch {
+                    name: name.to_string(),
+                    expected: "grid",
+                    found: "scalar",
+                }),
             ),
+            None => self.record_placeholder_error(ValidationError::new(
+                ValidationErrorKind::UnboundSymbol(name.to_string()),
+            )),
         }
     }
 

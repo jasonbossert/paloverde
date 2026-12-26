@@ -199,14 +199,20 @@ impl Graph {
     pub fn validate(&self) -> Result<NodeId> {
         let Some(root) = self.root else {
             return Err(ValidationReport {
-                errors: vec![(NodeId(0), ValidationError::new(ValidationErrorKind::EmptyGraph))],
+                errors: vec![(
+                    NodeId(0),
+                    ValidationError::new(ValidationErrorKind::EmptyGraph),
+                )],
             }
             .into());
         };
 
         if root.0 >= self.nodes.len() {
             return Err(ValidationReport {
-                errors: vec![(root, ValidationError::new(ValidationErrorKind::InvalidNode(root)))],
+                errors: vec![(
+                    root,
+                    ValidationError::new(ValidationErrorKind::InvalidNode(root)),
+                )],
             }
             .into());
         }

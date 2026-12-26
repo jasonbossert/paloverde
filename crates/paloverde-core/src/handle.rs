@@ -1,5 +1,5 @@
 //! Typed handles for user API
-//! 
+//!
 
 use std::{
     collections::HashMap,
@@ -11,14 +11,18 @@ use crate::{
     bind::bind_with_sources,
     compile::compile_plan,
     config::{BuildConfig, ExecConfig},
-    error::{PaloverdeError, ValidationError, ValidationErrorKind, SourceSpan, ValidationReport, Result},
+    error::{
+        PaloverdeError, Result, SourceSpan, ValidationError, ValidationErrorKind, ValidationReport,
+    },
     execute::{EvalResult, execute_compiled},
-    ir::{ast::{Expr, ExprKind}, semantic::{NodeId, GridSpec, Layout, DataType}},
+    ir::{
+        ast::{Expr, ExprKind},
+        semantic::{DataType, GridSpec, Layout, NodeId},
+    },
     lower::lower,
     optimize::{OptBudget, optimize},
-    raster::{RasterBuffer, DataSource, RuntimeValue}
+    raster::{DataSource, RasterBuffer, RuntimeValue},
 };
-
 
 #[derive(Debug, Clone)]
 pub struct Raster {
@@ -26,33 +30,36 @@ pub struct Raster {
     pub(crate) grid: GridMeta,
     pub(crate) label: Option<Arc<str>>,
     pub(crate) error: Option<Arc<ValidationError>>,
-    pub(crate) materialized: Option<Arc<RasterBuffer>>
+    pub(crate) materialized: Option<Arc<RasterBuffer>>,
 }
 
 impl Raster {
     pub fn symbolic<S: Into<String>>(name: S, dtype: DataType, layout: Layout) -> Self {
         let name = name.into();
-        let grid = GridSchema { layout, data_type: dtype };
+        let grid = GridSchema {
+            layout,
+            data_type: dtype,
+        };
 
         Self {
             expr: Expr::new(ExprKind::Raster(name.clone())),
             grid: GridMeta::Symbolic(grid),
             label: Some(name.into()),
             error: None,
-            materialized: None
+            materialized: None,
         }
     }
-    
+
     pub fn from_buffer(buffer: RasterBuffer) -> Self {
         let grid = buffer.grid;
         let buf = Arc::new(buffer);
-        
+
         Self {
             expr: Expr::new(ExprKind::BoundRaster(DataSource::Owned(buf.clone()))),
             grid: GridMeta::Concrete(grid),
             label: None,
             error: None,
-            materialized: Some(buf)
+            materialized: Some(buf),
         }
     }
 
@@ -81,7 +88,9 @@ impl Raster {
         let new_buf = Arc::new(RasterBuffer::with_valid(grid, values, valid)?);
 
         Ok(Self {
-            expr: Expr::new(ExprKind::BoundRaster(DataSource::Owned(Arc::clone(&new_buf)))),
+            expr: Expr::new(ExprKind::BoundRaster(DataSource::Owned(Arc::clone(
+                &new_buf,
+            )))),
             grid: GridMeta::Concrete(grid),
             label: self.label,
             error: self.error,
@@ -96,44 +105,44 @@ impl Raster {
         }
     }
 }
-    
-impl Raster {    
+
+impl Raster {
     pub fn grid(&self) -> GridMeta {
         self.grid
     }
-    
+
     pub fn shape(&self) -> Option<(usize, usize)> {
         match self.grid {
             GridMeta::Concrete(grid) => Some(grid.shape),
-            GridMeta::Symbolic(_) => None
+            GridMeta::Symbolic(_) => None,
         }
     }
 
     pub fn rows(&self) -> Option<usize> {
         match self.grid {
             GridMeta::Concrete(grid) => Some(grid.shape.0),
-            GridMeta::Symbolic(_) => None
+            GridMeta::Symbolic(_) => None,
         }
     }
 
     pub fn cols(&self) -> Option<usize> {
         match self.grid {
             GridMeta::Concrete(grid) => Some(grid.shape.1),
-            GridMeta::Symbolic(_) => None
+            GridMeta::Symbolic(_) => None,
         }
     }
 
     pub fn dtype(&self) -> DataType {
         match self.grid {
             GridMeta::Concrete(grid) => grid.data_type,
-            GridMeta::Symbolic(grid) => grid.data_type
+            GridMeta::Symbolic(grid) => grid.data_type,
         }
     }
 
     pub fn layout(&self) -> Layout {
         match self.grid {
             GridMeta::Concrete(grid) => grid.layout,
-            GridMeta::Symbolic(grid) => grid.layout
+            GridMeta::Symbolic(grid) => grid.layout,
         }
     }
 
@@ -148,7 +157,7 @@ impl Raster {
     pub fn as_buffer(&self) -> Option<&RasterBuffer> {
         self.materialized.as_deref()
     }
-    
+
     pub fn validate(&self) -> std::result::Result<(), ValidationReport> {
         let (graph, _) = bind_with_sources(&self.expr, &HashMap::new());
         match graph.validate() {
@@ -191,12 +200,7 @@ impl Raster {
 
 impl Raster {
     #[track_caller]
-    fn combine_raster(
-        &self,
-        rhs: &Raster,
-        op: fn(Expr, Expr) -> Expr,
-    ) -> Raster {
-        
+    fn combine_raster(&self, rhs: &Raster, op: fn(Expr, Expr) -> Expr) -> Raster {
         let error = if let Some(err) = &self.error {
             Some(Arc::clone(err))
         } else if let Some(err) = &rhs.error {
@@ -204,7 +208,7 @@ impl Raster {
         } else {
             check_grid_compatible(self.grid, rhs.grid).map(Arc::new)
         };
-        
+
         let expr = op(self.expr.clone(), rhs.expr.clone()).with_span(SourceSpan::caller());
 
         Raster {
@@ -217,11 +221,7 @@ impl Raster {
     }
 
     #[track_caller]
-    fn combine_scalar(
-        &self,
-        scalar: &Scalar,
-        op: fn(Expr, Expr) -> Expr,
-    ) -> Raster {
+    fn combine_scalar(&self, scalar: &Scalar, op: fn(Expr, Expr) -> Expr) -> Raster {
         let expr = op(self.expr.clone(), scalar.expr.clone());
         Raster {
             expr,
@@ -236,7 +236,6 @@ impl Raster {
 #[track_caller]
 fn check_grid_compatible(left: GridMeta, right: GridMeta) -> Option<ValidationError> {
     let err_kind = match (left, right) {
-        
         (GridMeta::Concrete(l), GridMeta::Concrete(r)) => {
             if l != r {
                 Some(ValidationErrorKind::GridMismatch { left: l, right: r })
@@ -244,7 +243,7 @@ fn check_grid_compatible(left: GridMeta, right: GridMeta) -> Option<ValidationEr
                 None
             }
         }
-        
+
         // Symbolic rasters don't know their shape yet during tracing,
         // so only compare dtype/layout schema:
         (GridMeta::Symbolic(l), GridMeta::Symbolic(r)) => {
@@ -257,7 +256,7 @@ fn check_grid_compatible(left: GridMeta, right: GridMeta) -> Option<ValidationEr
                 None
             }
         }
-        
+
         // Mixed Concrete + Symbolic (e.g., inside @pv.compile): compare dtype only
         _ => {
             let (ld, rd) = match (left, right) {
@@ -266,7 +265,10 @@ fn check_grid_compatible(left: GridMeta, right: GridMeta) -> Option<ValidationEr
                 _ => unreachable!(),
             };
             if ld != rd {
-                Some(ValidationErrorKind::DTypeMismatch { left: ld, right: rd })
+                Some(ValidationErrorKind::DTypeMismatch {
+                    left: ld,
+                    right: rd,
+                })
             } else {
                 None
             }
@@ -280,31 +282,27 @@ fn check_grid_compatible(left: GridMeta, right: GridMeta) -> Option<ValidationEr
     })
 }
 
-
-
-
-
 #[derive(Debug, Clone)]
 pub struct Scalar {
     expr: Expr,
-    data_type: DataType
+    data_type: DataType,
 }
 
 impl Scalar {
     pub fn constant(value: f32) -> Self {
         Self {
             expr: Expr::new(ExprKind::ConstF32(value)),
-            data_type: DataType::F32
+            data_type: DataType::F32,
         }
     }
-    
+
     pub fn symbolic(name: impl Into<String>, data_type: DataType) -> Self {
         Self {
             expr: Expr::new(ExprKind::Var(name.into())),
-            data_type
+            data_type,
         }
     }
-    
+
     pub fn item(&self) -> Result<Option<f32>> {
         if let ExprKind::ConstF32(v) = self.expr.kind() {
             return Ok(Some(*v));
@@ -321,25 +319,17 @@ impl Scalar {
 
 impl Scalar {
     #[track_caller]
-    fn combine_scalar(
-        &self,
-        scalar: &Scalar,
-        op: fn(Expr, Expr) -> Expr,
-    ) -> Scalar {
+    fn combine_scalar(&self, scalar: &Scalar, op: fn(Expr, Expr) -> Expr) -> Scalar {
         let expr = op(self.expr.clone(), scalar.expr.clone());
-        
+
         Scalar {
             expr,
-            data_type: self.data_type
+            data_type: self.data_type,
         }
     }
 
     #[track_caller]
-    fn combine_raster(
-        &self,
-        raster: &Raster,
-        op: fn(Expr, Expr) -> Expr,
-    ) -> Raster {
+    fn combine_raster(&self, raster: &Raster, op: fn(Expr, Expr) -> Expr) -> Raster {
         // Keep operand order as (scalar, raster) so non-commutative ops (like `-` or `/`) work later.
         let expr = op(self.expr.clone(), raster.expr.clone());
 
@@ -427,10 +417,42 @@ macro_rules! impl_binop_prim {
 
 macro_rules! impl_all_binops {
     ($trait:ident, $method:ident, $expr_ctor:expr) => {
-        impl_binop_refs!($trait, $method, Raster, Raster, Raster, combine_raster, $expr_ctor);
-        impl_binop_refs!($trait, $method, Raster, Scalar, Raster, combine_scalar, $expr_ctor);
-        impl_binop_refs!($trait, $method, Scalar, Raster, Raster, combine_raster, $expr_ctor);
-        impl_binop_refs!($trait, $method, Scalar, Scalar, Scalar, combine_scalar, $expr_ctor);
+        impl_binop_refs!(
+            $trait,
+            $method,
+            Raster,
+            Raster,
+            Raster,
+            combine_raster,
+            $expr_ctor
+        );
+        impl_binop_refs!(
+            $trait,
+            $method,
+            Raster,
+            Scalar,
+            Raster,
+            combine_scalar,
+            $expr_ctor
+        );
+        impl_binop_refs!(
+            $trait,
+            $method,
+            Scalar,
+            Raster,
+            Raster,
+            combine_raster,
+            $expr_ctor
+        );
+        impl_binop_refs!(
+            $trait,
+            $method,
+            Scalar,
+            Scalar,
+            Scalar,
+            combine_scalar,
+            $expr_ctor
+        );
 
         impl_binop_prim!($trait, $method, Raster, f32, $expr_ctor);
         impl_binop_prim!($trait, $method, Scalar, f32, $expr_ctor);
@@ -440,13 +462,12 @@ macro_rules! impl_all_binops {
 impl_all_binops!(Add, add, |a, b| Expr::new(ExprKind::Add(a, b)));
 impl_all_binops!(Mul, mul, |a, b| Expr::new(ExprKind::Mul(a, b)));
 
-
 // Distinguishes between a concrete, bound Raster and a symbolic tracing raster, where the //
-// size is unkown 
+// size is unkown
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GridMeta {
     Concrete(GridSpec),
-    Symbolic(GridSchema)
+    Symbolic(GridSchema),
 }
 
 /// Metadata for a symbolic raster grid
@@ -455,7 +476,6 @@ pub struct GridSchema {
     pub layout: Layout,
     pub data_type: DataType,
 }
-
 
 fn eval_expr(expr: &Expr, build_cfg: &BuildConfig, exec_cfg: &ExecConfig) -> Result<EvalResult> {
     let _ = exec_cfg;
@@ -476,7 +496,6 @@ fn eval_expr(expr: &Expr, build_cfg: &BuildConfig, exec_cfg: &ExecConfig) -> Res
     execute_compiled(&compiled, &inputs)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,10 +506,13 @@ mod tests {
     fn shared_expression_computes_properly() -> Result<()> {
         let dem = Raster::from_slice(&[1.0, 2.0, 3.0, 4.0], (2, 2)).unwrap();
         let bias = Raster::from_slice(&[1.0, 1.0, 2.0, 2.0], (2, 2)).unwrap();
-        
+
         let s = &dem * 2.0 + &bias;
         let out = (&s * &s).compute()?;
-        assert_eq!(out.as_buffer().unwrap().values, vec![9.0, 25.0, 64.0, 100.0]);
+        assert_eq!(
+            out.as_buffer().unwrap().values,
+            vec![9.0, 25.0, 64.0, 100.0]
+        );
         Ok(())
     }
 
@@ -498,22 +520,25 @@ mod tests {
     fn shared_expression_emits_single_producer_node() {
         let dem = Raster::from_slice(&[1.0, 2.0, 3.0, 4.0], (2, 2)).unwrap();
         let bias = Raster::from_slice(&[10.0, 20.0, 30.0, 40.0], (2, 2)).unwrap();
-    
+
         let s = &dem * 2.0 + &bias;
         let out = &s * &s;
-    
+
         let (graph, bound_sources) = bind_with_sources(&out.expr, &HashMap::new());
         graph.validate().unwrap();
-    
+
         // Only 2 bound inputs (`dem` and `bias`), not 4.
         assert_eq!(bound_sources.len(), 2);
-    
+
         // Root `s * s` references the exact same producer NodeId twice.
         let root = graph.root.expect("bound graph should have a root");
         match graph.get(root) {
             Some(GraphNode::Raster(RasterOp::Map { inputs, .. })) => {
                 assert_eq!(inputs.len(), 2);
-                assert_eq!(inputs[0], inputs[1], "expected shared producer node for `s`");
+                assert_eq!(
+                    inputs[0], inputs[1],
+                    "expected shared producer node for `s`"
+                );
             }
             other => panic!("expected root RasterOp::Map, got {other:?}"),
         }
@@ -523,15 +548,19 @@ mod tests {
     fn grid_mismatch_captures_caller_location() {
         let a = Raster::from_slice(&[1.0, 2.0, 3.0, 4.0], (2, 2)).unwrap();
         let b = Raster::from_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], (3, 2)).unwrap();
-    
+
         let expected_line = line!() + 1;
         let bad = &a + &b;
-    
+
         let err = bad.compute().unwrap_err();
         match err {
             PaloverdeError::Validation(report) => {
                 assert_eq!(report.errors.len(), 1);
-                let span = report.errors[0].1.span.as_ref().expect("expected SourceSpan");
+                let span = report.errors[0]
+                    .1
+                    .span
+                    .as_ref()
+                    .expect("expected SourceSpan");
                 assert_eq!(span.file, file!());
                 assert_eq!(span.line, expected_line);
             }
@@ -544,16 +573,20 @@ mod tests {
         let a = Raster::from_slice(&[1.0, 2.0, 3.0, 4.0], (2, 2)).unwrap();
         let b = Raster::from_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], (3, 2)).unwrap();
         let c = Raster::from_slice(&[1.0, 2.0, 3.0, 4.0], (1, 4)).unwrap();
-    
+
         let root_line = line!() + 1;
         let bad = &a + &b;
         let downstream = &bad * 2.0 + &c;
-    
+
         let err = downstream.compute().unwrap_err();
         match err {
             PaloverdeError::Validation(report) => {
                 assert_eq!(report.errors.len(), 1);
-                let span = report.errors[0].1.span.as_ref().expect("expected SourceSpan");
+                let span = report.errors[0]
+                    .1
+                    .span
+                    .as_ref()
+                    .expect("expected SourceSpan");
                 assert_eq!(span.line, root_line);
             }
             other => panic!("expected validation error, got {other:?}"),
@@ -583,8 +616,14 @@ mod tests {
             .iter()
             .map(|(_, err)| err.span.as_ref().expect("expected SourceSpan").line)
             .collect();
-        assert!(lines.contains(&line1), "missing line1 ({line1}) in {lines:?}");
-        assert!(lines.contains(&line2), "missing line2 ({line2}) in {lines:?}");
+        assert!(
+            lines.contains(&line1),
+            "missing line1 ({line1}) in {lines:?}"
+        );
+        assert!(
+            lines.contains(&line2),
+            "missing line2 ({line2}) in {lines:?}"
+        );
     }
 
     #[test]
@@ -616,8 +655,14 @@ mod tests {
             },
         )?;
 
-        assert_eq!(strict_out.as_buffer().unwrap().values, vec![2.0, 4.0, 6.0, 8.0]);
-        assert_eq!(fast_out.as_buffer().unwrap().values, vec![2.0, 4.0, 6.0, 8.0]);
+        assert_eq!(
+            strict_out.as_buffer().unwrap().values,
+            vec![2.0, 4.0, 6.0, 8.0]
+        );
+        assert_eq!(
+            fast_out.as_buffer().unwrap().values,
+            vec![2.0, 4.0, 6.0, 8.0]
+        );
         Ok(())
     }
 }

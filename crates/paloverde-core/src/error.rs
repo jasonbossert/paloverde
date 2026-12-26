@@ -10,9 +10,9 @@ pub type Result<T> = std::result::Result<T, PaloverdeError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceSpan {
-    pub file: &'static str, 
-    pub line: u32, 
-    pub col: u32
+    pub file: &'static str,
+    pub line: u32,
+    pub col: u32,
 }
 
 impl SourceSpan {
@@ -32,7 +32,6 @@ impl fmt::Display for SourceSpan {
         write!(f, "{}:{}:{}", self.file, self.line, self.col)
     }
 }
-
 
 #[derive(Error, Debug)]
 pub enum PaloverdeError {
@@ -74,7 +73,6 @@ impl fmt::Display for ValidationError {
 }
 
 impl std::error::Error for ValidationError {}
-
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum ValidationErrorKind {
