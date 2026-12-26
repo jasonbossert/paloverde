@@ -10,9 +10,9 @@ pub type Result<T> = std::result::Result<T, PaloverdeError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceSpan {
-    file: &'static str, 
-    line: u32, 
-    col: u32
+    pub file: &'static str, 
+    pub line: u32, 
+    pub col: u32
 }
 
 impl SourceSpan {
@@ -26,6 +26,13 @@ impl SourceSpan {
         }
     }
 }
+
+impl fmt::Display for SourceSpan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}:{}", self.file, self.line, self.col)
+    }
+}
+
 
 #[derive(Error, Debug)]
 pub enum PaloverdeError {
@@ -45,8 +52,7 @@ pub enum PaloverdeError {
     Execution(String),
 }
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
-#[error("{kind}")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationError {
     pub kind: ValidationErrorKind,
     pub span: Option<SourceSpan>,
@@ -57,6 +63,18 @@ impl ValidationError {
         Self { kind, span: None }
     }
 }
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.span {
+            Some(span) => write!(f, "{} (at {span})", self.kind),
+            None => write!(f, "{}", self.kind),
+        }
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum ValidationErrorKind {
