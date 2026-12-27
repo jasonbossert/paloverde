@@ -1,3 +1,5 @@
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -135,3 +137,94 @@ def test_ir_public_surface_and_raster_layout() -> None:
     assert not hasattr(pv.ir, "symbolic_raster")
     assert not hasattr(pv.ir, "symbolic_scalar")
     assert not hasattr(pv.ir, "to_expr")
+
+
+def test_compile_numpy_scalars_kwargs_static_args_and_exec_config() -> None:
+    @pv.compile
+    def scaled(
+        x: pv.Raster,
+        factor: float | pv.Scalar | np.number[Any],
+        *,
+        square: bool | np.bool_ = False,
+    ) -> pv.Raster:
+        out = x * factor
+        return out * out if square else out
+
+    x = pv.from_numpy(np.array([[1.0, 2.0]], dtype=np.float32))
+
+    np.testing.assert_allclose(scaled(x, 2.0).to_numpy(), [[2.0, 4.0]])
+    assert scaled.cache_size == 1
+
+    # NumPy numeric scalars share the scalar signature with Python floats.
+    np.testing.assert_allclose(scaled(x, np.float32(3.0)).to_numpy(), [[3.0, 6.0]])
+    np.testing.assert_allclose(scaled(x, np.int32(4)).to_numpy(), [[4.0, 8.0]])
+    assert scaled.cache_size == 1
+
+    # exec_config never invalidates compiled plans.
+    with pv.exec_config(tile_size=(32, 32), threads=2):
+        np.testing.assert_allclose(scaled(x, 5.0).to_numpy(), [[5.0, 10.0]])
+    assert scaled.cache_size == 1
+
+    # Static boolean kwarg specializes a separate plan; np.bool_ is also static.
+    np.testing.assert_allclose(scaled(x, 2.0, square=True).to_numpy(), [[4.0, 16.0]])
+    assert scaled.cache_size == 2
+    np.testing.assert_allclose(
+        scaled(x, 2.0, square=np.bool_(True)).to_numpy(), [[4.0, 16.0]]
+    )
+    assert scaled.cache_size == 3
+
+    # Unhashable static argument fails cleanly.
+    with pytest.raises(TypeError, match="unhashable static argument"):
+        _ = scaled(x, 2.0, square=[True])
+
+
+def test_compile_method_decorator_and_scalar_math_mode_override() -> None:
+    class Model:
+        def __init__(self, bias: float) -> None:
+            self.bias = bias
+
+        @pv.compile(math_mode=pv.MathMode.Fast)
+        def run(self, x: pv.Raster, scale: pv.Scalar) -> pv.Raster:
+            return x * scale + self.bias
+
+    model = Model(bias=1.5)
+    x = pv.from_numpy(np.array([[2.0, 4.0]], dtype=np.float32))
+    nan_zero = pv.Scalar.constant(float("nan")) * 0.0
+
+    # Even under Strict context, @pv.compile(math_mode=Fast) evaluates Scalar in Fast mode.
+    with pv.config(math_mode=pv.MathMode.Strict):
+        out = model.run(x, nan_zero)
+    np.testing.assert_allclose(out.to_numpy(), [[1.5, 1.5]])
+    assert Model.run.cache_size == 1
+
+
+def test_compile_rejects_captured_raster_and_invalid_decorator_args() -> None:
+    captured = pv.from_numpy(np.ones((2, 2), dtype=np.float32))
+
+    @pv.compile
+    def uses_captured(x: pv.Raster) -> pv.Raster:
+        return x + captured
+
+    x = pv.from_numpy(np.ones((2, 2), dtype=np.float32))
+    with pytest.raises(ValueError, match="cannot capture concrete Raster"):
+        _ = uses_captured(x)
+
+    with pytest.raises(TypeError, match="expected a callable"):
+        _ = pv.compile(123)  # ty: ignore[no-matching-overload]
+
+    with pytest.raises(TypeError, match="math_mode must be a MathMode"):
+        _ = pv.compile(math_mode="fast")  # ty: ignore[invalid-argument-type]
+
+
+def test_compile_skips_unused_lazy_input() -> None:
+    @pv.compile
+    def only_first(a: pv.Raster, b: pv.Raster) -> pv.Raster:
+        _ = b
+        return a * 2.0
+
+    a = pv.from_numpy(np.array([[1.0, 2.0]], dtype=np.float32))
+    # Invalid lazy raster that would raise if materialized.
+    bad_lazy = a + pv.from_numpy(np.ones((3, 2), dtype=np.float32))
+
+    out = only_first(a, bad_lazy)
+    np.testing.assert_allclose(out.to_numpy(), [[2.0, 4.0]])

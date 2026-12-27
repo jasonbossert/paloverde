@@ -33,6 +33,16 @@ class CompiledFunction(Protocol[P]):
 
     def cache_clear(self) -> None: ...
 
+    @overload
+    def __get__(
+        self, instance: None, owner: type | None = None
+    ) -> CompiledFunction[P]: ...
+
+    @overload
+    def __get__(
+        self, instance: Any, owner: type | None = None
+    ) -> Callable[..., Raster]: ...
+
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> Raster: ...
 
 
