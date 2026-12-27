@@ -98,8 +98,14 @@ class MathMode(enum.Enum):
 
 def compile(expr: ir.Expr, rasters: typing.Mapping[builtins.str, tuple[builtins.int, builtins.int]], scalars: typing.Optional[typing.Sequence[builtins.str]] = None, math_mode: MathMode = MathMode.Strict) -> CompiledPlan: ...
 
-def from_numpy(arr: typing.Any, valid_mask: typing.Optional[typing.Any] = None, name: typing.Optional[builtins.str] = None, copy: typing.Optional[typing.Any] = None) -> Raster:
+def from_numpy(arr: typing.Any, valid_mask: typing.Optional[typing.Any] = None, name: typing.Optional[builtins.str] = None, copy: typing.Literal['auto'] | builtins.bool | None = None) -> Raster:
     r"""
     Construct a data-bound `Raster` from a 2D NumPy array or `MaskedArray`.
+    
+    `copy="auto"` (default) zero-copies C-contiguous, aligned `float32` arrays
+    whose underlying `ndarray` buffer is read-only, and copies otherwise.
+    `copy=True` always copies; `copy=False` requires zero-copy eligibility and
+    raises `ValueError` otherwise. Callers using zero-copy must not re-enable
+    mutability via `arr.setflags(write=True)` while the `Raster` is live.
     """
 

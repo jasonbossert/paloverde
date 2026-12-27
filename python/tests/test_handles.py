@@ -146,3 +146,89 @@ def test_from_numpy_zero_copy_modes() -> None:
     assert from_numpy(f_ro, copy="auto").is_materialized
     with pytest.raises(ValueError, match="C-contiguous"):
         from_numpy(f_ro, copy=False)
+
+
+def test_from_numpy_zero_copy_hardening_and_edge_cases() -> None:
+    # Read-only view of a writable base must NOT be zero-copied.
+    base = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    ro_view_of_rw = base[:]
+    ro_view_of_rw.setflags(write=False)
+
+    r_view_auto = from_numpy(ro_view_of_rw, copy="auto")
+    assert r_view_auto.is_materialized
+    base[0, 0] = 999.0
+    np.testing.assert_array_equal(
+        r_view_auto.to_numpy(), np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    )
+    with pytest.raises(ValueError, match="writable base"):
+        from_numpy(ro_view_of_rw, copy=False)
+
+    # Read-only view of a read-only base IS safe to zero-copy.
+    ro_base = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    ro_base.setflags(write=False)
+    ro_view = ro_base[:]
+    assert not from_numpy(ro_view, copy="auto").is_materialized
+    assert not from_numpy(ro_view, copy=False).is_materialized
+
+    # Misaligned read-only C-contiguous float32 view of a read-only ndarray falls back
+    # under copy="auto" and raises an alignment error under copy=False.
+    raw_nd = np.zeros(17, dtype=np.uint8)
+    raw_nd.setflags(write=False)
+    unaligned = raw_nd[1:].view(np.float32).reshape(2, 2)
+    assert unaligned.flags.c_contiguous
+    assert not unaligned.flags.aligned
+    assert from_numpy(unaligned, copy="auto").is_materialized
+    with pytest.raises(ValueError, match="aligned"):
+        from_numpy(unaligned, copy=False)
+
+    # Strided / sliced read-only array falls back under copy="auto", fails under copy=False.
+    big = np.arange(16, dtype=np.float32).reshape(4, 4)
+    big.setflags(write=False)
+    strided = big[::2, ::2]
+    assert from_numpy(strided, copy="auto").is_materialized
+    with pytest.raises(ValueError, match="C-contiguous"):
+        from_numpy(strided, copy=False)
+
+    # float64 / int32 arrays coerce cleanly under copy="auto", fail under copy=False.
+    for dtype in (np.float64, np.int32):
+        arr = np.array([[1, 2], [3, 4]], dtype=dtype)
+        arr.setflags(write=False)
+        r = from_numpy(arr, copy="auto")
+        assert r.is_materialized
+        assert r.dtype == "float32"
+        np.testing.assert_array_equal(
+            r.to_numpy(), np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+        )
+        with pytest.raises(ValueError, match="float32"):
+            from_numpy(arr, copy=False)
+
+    # Zero-sized read-only arrays work under both copy="auto" and copy=False.
+    for shape in ((0, 0), (0, 5), (5, 0)):
+        z = np.empty(shape, dtype=np.float32)
+        z.setflags(write=False)
+        rz = from_numpy(z, copy=False)
+        assert rz.shape == shape
+        out = (rz * 2.0).compute()
+        assert out.shape == shape
+
+    # Unmasked MaskedArray skips allocating a validity mask.
+    ma_nomask = np.ma.array(np.ones((2, 2), dtype=np.float32), mask=np.ma.nomask)
+    r_nomask = from_numpy(ma_nomask)
+    vals, valid = r_nomask.to_numpy_parts()
+    assert valid is None
+    np.testing.assert_array_equal(vals, np.ones((2, 2), dtype=np.float32))
+    assert r_nomask.to_masked_array().mask is np.ma.nomask
+
+    # Invalid copy modes, MaskedArray with copy=False, bad valid_mask shapes, lazy Raster input.
+    with pytest.raises(ValueError, match="invalid copy mode"):
+        from_numpy(ro_base, copy="yes")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="invalid copy mode"):
+        from_numpy(ro_base, copy=123)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="MaskedArray"):
+        from_numpy(ma_nomask, copy=False)
+    with pytest.raises(ValueError, match="valid_mask shape"):
+        from_numpy(ro_base, valid_mask=np.ones((3, 2), dtype=bool))
+    with pytest.raises(ValueError, match="2D boolean"):
+        from_numpy(ro_base, valid_mask=np.ones((4,), dtype=bool))
+    with pytest.raises(TypeError, match="lazy Raster"):
+        from_numpy(r_nomask * 2.0)
