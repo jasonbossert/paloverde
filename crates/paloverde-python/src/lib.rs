@@ -121,7 +121,7 @@ fn borrow_numpy_views<'py>(
 
 type PyRasterOutput = (Py<PyArray2<f32>>, Option<Py<PyArray2<bool>>>);
 
-fn raster_buffer_to_numpy(py: Python<'_>, buf: RasterBuffer) -> PyResult<PyRasterOutput> {
+fn buffer_to_numpy_parts(py: Python<'_>, buf: &RasterBuffer) -> PyResult<PyRasterOutput> {
     let (rows, cols) = buf.grid.shape;
     let out_arr = PyArray2::<f32>::zeros(py, [rows, cols], false);
     // SAFETY: `out_arr` was just allocated with shape `[rows, cols]` in C-order
@@ -133,7 +133,7 @@ fn raster_buffer_to_numpy(py: Python<'_>, buf: RasterBuffer) -> PyResult<PyRaste
             .copy_from_slice(&buf.values);
     }
 
-    let out_mask = match buf.valid {
+    let out_mask = match &buf.valid {
         Some(valid_bytes) => {
             let mask_arr = PyArray2::<bool>::zeros(py, [rows, cols], false);
             // SAFETY: `mask_arr` was just allocated with shape `[rows, cols]` in C-order
@@ -152,6 +152,10 @@ fn raster_buffer_to_numpy(py: Python<'_>, buf: RasterBuffer) -> PyResult<PyRaste
     };
 
     Ok((out_arr.unbind(), out_mask))
+}
+
+fn raster_buffer_to_numpy(py: Python<'_>, buf: RasterBuffer) -> PyResult<PyRasterOutput> {
+    buffer_to_numpy_parts(py, &buf)
 }
 
 #[gen_stub_pyclass]
@@ -388,6 +392,83 @@ impl PyRaster {
         Ok(PyRaster { inner })
     }
 
+    /// Return `(values, valid_mask)` as NumPy arrays, computing first if lazy.
+    #[gen_stub(override_return_type(
+        type_repr = "tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.bool_] | None]",
+        imports = ("numpy", "numpy.typing")
+    ))]
+    fn to_numpy_parts(&self, py: Python<'_>) -> PyResult<PyRasterOutput> {
+        if let Some(buf) = self.inner.as_buffer() {
+            return buffer_to_numpy_parts(py, buf);
+        }
+        let materialized = self.compute(py)?;
+        let buf = materialized.inner.as_buffer().ok_or_else(|| {
+            PyValueError::new_err("compute() did not produce a materialized buffer")
+        })?;
+        buffer_to_numpy_parts(py, buf)
+    }
+
+    /// Return a `float32` NumPy array with invalid cells filled with `nodata`
+    /// (default `NaN`), computing first if lazy.
+    #[pyo3(signature = (nodata=f32::NAN))]
+    #[gen_stub(override_return_type(
+        type_repr = "numpy.typing.NDArray[numpy.float32]",
+        imports = ("numpy", "numpy.typing")
+    ))]
+    fn to_numpy(&self, py: Python<'_>, nodata: f32) -> PyResult<Py<PyArray2<f32>>> {
+        let owned;
+        let buf = if let Some(b) = self.inner.as_buffer() {
+            b
+        } else {
+            owned = self.compute(py)?;
+            owned.inner.as_buffer().ok_or_else(|| {
+                PyValueError::new_err("compute() did not produce a materialized buffer")
+            })?
+        };
+        let (rows, cols) = buf.grid.shape;
+        let out_arr = PyArray2::<f32>::zeros(py, [rows, cols], false);
+        // SAFETY: `out_arr` was just allocated with shape `[rows, cols]` in C-order
+        // and is uniquely owned here with the GIL held, so no other references exist.
+        let dst = unsafe {
+            out_arr
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+        };
+        match &buf.valid {
+            Some(valid_bytes) => {
+                for ((d, &v), &ok) in dst
+                    .iter_mut()
+                    .zip(buf.values.iter())
+                    .zip(valid_bytes.iter())
+                {
+                    *d = if ok != 0 { v } else { nodata };
+                }
+            }
+            None => dst.copy_from_slice(&buf.values),
+        }
+        Ok(out_arr.unbind())
+    }
+
+    /// Return a `numpy.ma.MaskedArray`, inverting `valid_mask` to NumPy's
+    /// `True = masked` convention. Computes first if lazy.
+    fn to_masked_array(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let (values, valid_mask) = self.to_numpy_parts(py)?;
+        let np = py.import("numpy")?;
+        let ma = np.getattr("ma")?;
+        let kwargs = pyo3::types::PyDict::new(py);
+        match valid_mask {
+            Some(valid) => {
+                let np_mask = np.call_method1("logical_not", (valid,))?;
+                kwargs.set_item("mask", np_mask)?;
+            }
+            None => {
+                kwargs.set_item("mask", ma.getattr("nomask")?)?;
+            }
+        }
+        let masked = ma.call_method("array", (values,), Some(&kwargs))?;
+        Ok(masked.unbind())
+    }
+
     fn __add__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
         if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
             return Ok(PyRaster {
@@ -560,6 +641,114 @@ pub fn lit(value: f32) -> PyExpr {
     }
 }
 
+fn validate_copy_mode(copy: &Bound<'_, PyAny>) -> PyResult<()> {
+    if let Ok(s) = copy.extract::<String>() {
+        if s == "auto" {
+            return Ok(());
+        }
+        return Err(PyValueError::new_err(format!(
+            "invalid copy mode `{s}`; expected \"auto\", True, or False"
+        )));
+    }
+    if let Ok(b) = copy.extract::<bool>() {
+        if b {
+            return Ok(());
+        }
+        return Err(PyValueError::new_err(
+            "copy=False is not yet enabled; use copy=\"auto\" or copy=True",
+        ));
+    }
+    Err(PyValueError::new_err(
+        "invalid copy mode; expected \"auto\", True, or False",
+    ))
+}
+
+fn extract_valid_mask_vec(
+    mask_obj: &Bound<'_, PyAny>,
+    expected_shape: (usize, usize),
+) -> PyResult<Vec<u8>> {
+    let py = mask_obj.py();
+    let np = py.import("numpy")?;
+    let mask_arr_obj = np.call_method1("ascontiguousarray", (mask_obj, np.getattr("bool_")?))?;
+    let mask_arr: PyReadonlyArray2<'_, bool> = mask_arr_obj
+        .extract()
+        .map_err(|_| PyValueError::new_err("valid_mask must be a 2D boolean array"))?;
+    let shape = mask_arr.shape();
+    if (shape[0], shape[1]) != expected_shape {
+        return Err(PyValueError::new_err(format!(
+            "valid_mask shape ({}, {}) does not match array shape {expected_shape:?}",
+            shape[0], shape[1]
+        )));
+    }
+    let slice = mask_arr
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("valid_mask must be C-contiguous"))?;
+    Ok(slice.iter().map(|&b| u8::from(b)).collect())
+}
+
+/// Construct a data-bound `Raster` from a 2D NumPy array or `MaskedArray`.
+#[gen_stub_pyfunction]
+#[pyfunction]
+#[pyo3(signature = (arr, valid_mask=None, name=None, copy=None))]
+pub fn from_numpy(
+    py: Python<'_>,
+    arr: &Bound<'_, PyAny>,
+    valid_mask: Option<&Bound<'_, PyAny>>,
+    name: Option<String>,
+    copy: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyRaster> {
+    if let Some(copy_obj) = copy {
+        validate_copy_mode(copy_obj)?;
+    }
+
+    let np = py.import("numpy")?;
+    let ma = np.getattr("ma")?;
+    let is_masked: bool = ma.call_method1("isMaskedArray", (arr,))?.extract()?;
+
+    if is_masked && valid_mask.is_some() {
+        return Err(PyValueError::new_err(
+            "cannot pass both a MaskedArray and an explicit valid_mask",
+        ));
+    }
+
+    let data_obj = if is_masked {
+        ma.call_method1("getdata", (arr,))?
+    } else {
+        arr.clone()
+    };
+
+    let c_arr_obj = np.call_method1("ascontiguousarray", (data_obj, np.getattr("float32")?))?;
+    let c_arr: PyReadonlyArray2<'_, f32> = c_arr_obj
+        .extract()
+        .map_err(|_| PyValueError::new_err("from_numpy expects a 2D numeric array"))?;
+    let shape = c_arr.shape();
+    let expected_shape = (shape[0], shape[1]);
+    let values = c_arr
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("array must be C-contiguous"))?;
+
+    let mut raster = Raster::from_slice(values, expected_shape).map_err(to_py_err)?;
+
+    let valid_vec = if is_masked {
+        let np_mask = ma.call_method1("getmaskarray", (arr,))?;
+        let inverted = np.call_method1("logical_not", (np_mask,))?;
+        Some(extract_valid_mask_vec(&inverted, expected_shape)?)
+    } else if let Some(mask_obj) = valid_mask {
+        Some(extract_valid_mask_vec(mask_obj, expected_shape)?)
+    } else {
+        None
+    };
+
+    if let Some(valid) = valid_vec {
+        raster = raster.with_valid_mask(valid).map_err(to_py_err)?;
+    }
+    if let Some(label) = name {
+        raster = raster.with_name(label);
+    }
+
+    Ok(PyRaster { inner: raster })
+}
+
 #[gen_stub_pyfunction]
 #[pyfunction]
 #[pyo3(signature = (expr, rasters, scalars=None, math_mode=PyMathMode::Strict))]
@@ -618,6 +807,7 @@ fn _paloverde(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRaster>()?;
     m.add_class::<PyScalar>()?;
     m.add_class::<PyCompiledPlan>()?;
+    m.add_function(wrap_pyfunction!(from_numpy, m)?)?;
     m.add_function(wrap_pyfunction!(compile, m)?)?;
 
     Ok(())

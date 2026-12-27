@@ -13,6 +13,7 @@ __all__ = [
     "Raster",
     "Scalar",
     "compile",
+    "from_numpy",
     "ir",
 ]
 
@@ -48,6 +49,20 @@ class Raster:
         Compile and execute this lazy raster using the active `config` / `exec_config`,
         releasing the GIL during computation.
         """
+    def to_numpy_parts(self) -> tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.bool_] | None]:
+        r"""
+        Return `(values, valid_mask)` as NumPy arrays, computing first if lazy.
+        """
+    def to_numpy(self, nodata: builtins.float = float('nan')) -> numpy.typing.NDArray[numpy.float32]:
+        r"""
+        Return a `float32` NumPy array with invalid cells filled with `nodata`
+        (default `NaN`), computing first if lazy.
+        """
+    def to_masked_array(self) -> typing.Any:
+        r"""
+        Return a `numpy.ma.MaskedArray`, inverting `valid_mask` to NumPy's
+        `True = masked` convention. Computes first if lazy.
+        """
     def __add__(self, rhs: typing.Any) -> Raster: ...
     def __radd__(self, lhs: typing.Any) -> Raster: ...
     def __mul__(self, rhs: typing.Any) -> Raster: ...
@@ -82,4 +97,9 @@ class MathMode(enum.Enum):
     Fast = ...
 
 def compile(expr: ir.Expr, rasters: typing.Mapping[builtins.str, tuple[builtins.int, builtins.int]], scalars: typing.Optional[typing.Sequence[builtins.str]] = None, math_mode: MathMode = MathMode.Strict) -> CompiledPlan: ...
+
+def from_numpy(arr: typing.Any, valid_mask: typing.Optional[typing.Any] = None, name: typing.Optional[builtins.str] = None, copy: typing.Optional[typing.Any] = None) -> Raster:
+    r"""
+    Construct a data-bound `Raster` from a 2D NumPy array or `MaskedArray`.
+    """
 

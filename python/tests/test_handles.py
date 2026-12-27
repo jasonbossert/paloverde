@@ -1,7 +1,8 @@
+import numpy as np
 import pytest
 
 import paloverde as pv
-from paloverde._paloverde import Raster, Scalar
+from paloverde._paloverde import Raster, Scalar, from_numpy
 
 
 def test_math_mode_is_hashable() -> None:
@@ -23,12 +24,83 @@ def test_scalar_constant_arithmetic_and_item() -> None:
         _ = s + "bad"  # type: ignore[operator]
 
 
-def test_raster_class_exposed() -> None:
-    assert Raster is not None
-    assert hasattr(Raster, "shape")
-    assert hasattr(Raster, "dtype")
-    assert hasattr(Raster, "is_materialized")
-    assert hasattr(Raster, "compute")
-    assert hasattr(Raster, "validate")
-    assert hasattr(Raster, "__bool__")
-    assert hasattr(Raster, "__array__")
+def test_from_numpy_arithmetic_compute_and_exports() -> None:
+    dem_arr = np.array([[1.0, 2.0], [99.0, 4.0]], dtype=np.float32)
+    dem_mask = np.array([[True, True], [False, True]], dtype=bool)
+    bias_arr = np.array([[0.5, 1.0], [2.0, -1.0]], dtype=np.float32)
+
+    dem = from_numpy(dem_arr, valid_mask=dem_mask, name="dem")
+    bias = from_numpy(bias_arr, name="bias")
+
+    assert isinstance(dem, Raster)
+    assert dem.shape == (2, 2)
+    assert dem.dtype == "float32"
+    assert dem.is_materialized
+    assert dem.label() == "dem"
+
+    shared = dem * 2.0 + bias
+    expr = shared * shared
+    assert not expr.is_materialized
+
+    with pytest.raises(TypeError, match="truth value"):
+        _ = bool(expr)
+
+    with pytest.raises(TypeError, match="lazy Raster"):
+        _ = np.asarray(expr)
+
+    out = expr.compute()
+    assert out.is_materialized
+    assert out.shape == (2, 2)
+
+    vals, valid = out.to_numpy_parts()
+    assert vals.dtype == np.float32
+    assert valid is not None
+    assert valid.dtype == bool
+    np.testing.assert_array_equal(
+        vals, np.array([[6.25, 25.0], [0.0, 49.0]], dtype=np.float32)
+    )
+    np.testing.assert_array_equal(valid, dem_mask)
+
+    filled = out.to_numpy(nodata=-9999.0)
+    np.testing.assert_array_equal(
+        filled, np.array([[6.25, 25.0], [-9999.0, 49.0]], dtype=np.float32)
+    )
+
+
+def test_masked_array_round_trip_and_fortran_copy() -> None:
+    arr = np.asfortranarray(np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32))
+    ma_in = np.ma.array(arr, mask=[[False, True], [False, False]])
+
+    r = from_numpy(ma_in, name="masked")
+    out = (r * Scalar.constant(3.0)).compute()
+    ma_out = out.to_masked_array()
+
+    assert np.ma.isMaskedArray(ma_out)
+    np.testing.assert_array_equal(ma_out.mask, [[False, True], [False, False]])
+    np.testing.assert_array_equal(
+        np.ma.getdata(ma_out)[~ma_out.mask],
+        np.array([3.0, 9.0, 12.0], dtype=np.float32),
+    )
+
+
+def test_from_numpy_validation_and_mismatch() -> None:
+    a = from_numpy(np.ones((2, 2), dtype=np.float32))
+    b = from_numpy(np.ones((3, 2), dtype=np.float32))
+
+    bad = a + b
+    with pytest.raises(ValueError, match="mismatch"):
+        bad.validate()
+    with pytest.raises(ValueError, match="mismatch"):
+        bad.compute()
+
+    with pytest.raises(ValueError, match="2D"):
+        from_numpy(np.ones((4,), dtype=np.float32))
+
+    with pytest.raises(ValueError, match="MaskedArray"):
+        from_numpy(
+            np.ma.array(np.ones((2, 2), dtype=np.float32), mask=False),
+            valid_mask=np.ones((2, 2), dtype=bool),
+        )
+
+    with pytest.raises(ValueError, match="copy=False"):
+        from_numpy(np.ones((2, 2), dtype=np.float32), copy=False)
