@@ -8,7 +8,7 @@ use numpy::{Element, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayM
 use paloverde::bind::bind;
 use paloverde::compile::{CompiledPlan, compile_plan};
 use paloverde::config::{BuildConfig, ExecConfig};
-use paloverde::error::PaloverdeError;
+use paloverde::error::{PaloverdeError, SourceSpan};
 use paloverde::execute::execute_compiled;
 use paloverde::ir::ast::{Expr, lit as rs_lit, raster as rs_raster, var as rs_var};
 use paloverde::ir::physical::OutputTarget;
@@ -17,7 +17,7 @@ use paloverde::ir::semantic::{
 };
 use paloverde::lower::lower;
 use paloverde::optimize::{OptBudget, optimize};
-use paloverde::raster::{RasterBacking, RasterBuffer, RasterView, RuntimeValue};
+use paloverde::raster::{RasterBacking, RasterView, RuntimeValue};
 use paloverde::{Raster, Scalar};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -28,6 +28,15 @@ use pyo3_stub_gen::derive::{
 
 fn to_py_err(err: PaloverdeError) -> PyErr {
     PyValueError::new_err(err.to_string())
+}
+
+fn py_caller_span(py: Python<'_>) -> Option<SourceSpan> {
+    let sys = py.import("sys").ok()?;
+    let frame = sys.call_method1("_getframe", (0,)).ok()?;
+    let code = frame.getattr("f_code").ok()?;
+    let file: String = code.getattr("co_filename").ok()?.extract().ok()?;
+    let line: u32 = frame.getattr("f_lineno").ok()?.extract().ok()?;
+    Some(SourceSpan::new(file, line, 0))
 }
 
 fn dtype_name(dtype: DataType) -> &'static str {
@@ -122,8 +131,8 @@ fn borrow_numpy_views<'py>(
 
 type PyRasterOutput = (Py<PyArray2<f32>>, Option<Py<PyArray2<bool>>>);
 
-fn buffer_to_numpy_parts(py: Python<'_>, buf: &RasterBuffer) -> PyResult<PyRasterOutput> {
-    let (rows, cols) = buf.grid.shape;
+fn view_to_numpy_parts(py: Python<'_>, view: RasterView<'_>) -> PyResult<PyRasterOutput> {
+    let (rows, cols) = view.grid.shape;
     let out_arr = PyArray2::<f32>::zeros(py, [rows, cols], false);
     // SAFETY: `out_arr` was just allocated with shape `[rows, cols]` in C-order
     // and is uniquely owned here with the GIL held, so no other references exist.
@@ -131,10 +140,10 @@ fn buffer_to_numpy_parts(py: Python<'_>, buf: &RasterBuffer) -> PyResult<PyRaste
         out_arr
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(e.to_string()))?
-            .copy_from_slice(&buf.values);
+            .copy_from_slice(view.values);
     }
 
-    let out_mask = match &buf.valid {
+    let out_mask = match view.valid {
         Some(valid_bytes) => {
             let mask_arr = PyArray2::<bool>::zeros(py, [rows, cols], false);
             // SAFETY: `mask_arr` was just allocated with shape `[rows, cols]` in C-order
@@ -153,10 +162,6 @@ fn buffer_to_numpy_parts(py: Python<'_>, buf: &RasterBuffer) -> PyResult<PyRaste
     };
 
     Ok((out_arr.unbind(), out_mask))
-}
-
-fn raster_buffer_to_numpy(py: Python<'_>, buf: RasterBuffer) -> PyResult<PyRasterOutput> {
-    buffer_to_numpy_parts(py, &buf)
 }
 
 #[gen_stub_pyclass]
@@ -399,14 +404,14 @@ impl PyRaster {
         imports = ("numpy", "numpy.typing")
     ))]
     fn to_numpy_parts(&self, py: Python<'_>) -> PyResult<PyRasterOutput> {
-        if let Some(buf) = self.inner.as_buffer() {
-            return buffer_to_numpy_parts(py, buf);
+        if let Some(view) = self.inner.as_view() {
+            return view_to_numpy_parts(py, view);
         }
         let materialized = self.compute(py)?;
-        let buf = materialized.inner.as_buffer().ok_or_else(|| {
+        let view = materialized.inner.as_view().ok_or_else(|| {
             PyValueError::new_err("compute() did not produce a materialized buffer")
         })?;
-        buffer_to_numpy_parts(py, buf)
+        view_to_numpy_parts(py, view)
     }
 
     /// Return a `float32` NumPy array with invalid cells filled with `nodata`
@@ -418,15 +423,15 @@ impl PyRaster {
     ))]
     fn to_numpy(&self, py: Python<'_>, nodata: f32) -> PyResult<Py<PyArray2<f32>>> {
         let owned;
-        let buf = if let Some(b) = self.inner.as_buffer() {
-            b
+        let view = if let Some(v) = self.inner.as_view() {
+            v
         } else {
             owned = self.compute(py)?;
-            owned.inner.as_buffer().ok_or_else(|| {
+            owned.inner.as_view().ok_or_else(|| {
                 PyValueError::new_err("compute() did not produce a materialized buffer")
             })?
         };
-        let (rows, cols) = buf.grid.shape;
+        let (rows, cols) = view.grid.shape;
         let out_arr = PyArray2::<f32>::zeros(py, [rows, cols], false);
         // SAFETY: `out_arr` was just allocated with shape `[rows, cols]` in C-order
         // and is uniquely owned here with the GIL held, so no other references exist.
@@ -435,17 +440,17 @@ impl PyRaster {
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(e.to_string()))?
         };
-        match &buf.valid {
+        match view.valid {
             Some(valid_bytes) => {
                 for ((d, &v), &ok) in dst
                     .iter_mut()
-                    .zip(buf.values.iter())
+                    .zip(view.values.iter())
                     .zip(valid_bytes.iter())
                 {
                     *d = if ok != 0 { v } else { nodata };
                 }
             }
-            None => dst.copy_from_slice(&buf.values),
+            None => dst.copy_from_slice(view.values),
         }
         Ok(out_arr.unbind())
     }
@@ -470,10 +475,10 @@ impl PyRaster {
         Ok(masked.unbind())
     }
 
-    fn __add__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
+    fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
         if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
             return Ok(PyRaster {
-                inner: &self.inner + &r.inner,
+                inner: self.inner.add_with_span(&r.inner, py_caller_span(py)),
             });
         }
         if let Ok(s) = rhs.extract::<PyRef<'_, PyScalar>>() {
@@ -507,10 +512,10 @@ impl PyRaster {
         ))
     }
 
-    fn __mul__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
+    fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
         if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
             return Ok(PyRaster {
-                inner: &self.inner * &r.inner,
+                inner: self.inner.mul_with_span(&r.inner, py_caller_span(py)),
             });
         }
         if let Ok(s) = rhs.extract::<PyRef<'_, PyScalar>>() {
@@ -557,7 +562,7 @@ impl PyRaster {
         copy: Option<bool>,
     ) -> PyResult<Py<PyAny>> {
         let _ = (dtype, copy);
-        if !self.inner.is_materialized() {
+        if self.inner.as_view().is_none() {
             return Err(PyTypeError::new_err(
                 "Cannot implicitly convert lazy Raster to NumPy; call .compute() or .to_numpy()",
             ));
@@ -614,7 +619,7 @@ impl PyCompiledPlan {
             .map_err(to_py_err)?;
 
         let out_buf = eval_res.into_raster().map_err(to_py_err)?;
-        raster_buffer_to_numpy(py, out_buf)
+        view_to_numpy_parts(py, out_buf.as_view())
     }
 }
 

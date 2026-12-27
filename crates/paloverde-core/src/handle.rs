@@ -21,7 +21,7 @@ use crate::{
     },
     lower::lower,
     optimize::{OptBudget, optimize},
-    raster::{DataSource, RasterBacking, RasterBuffer, RuntimeValue},
+    raster::{DataSource, RasterBacking, RasterBuffer, RasterView, RuntimeValue},
 };
 
 #[derive(Debug, Clone)]
@@ -170,6 +170,28 @@ impl Raster {
         self.materialized.as_deref()
     }
 
+    pub fn as_view(&self) -> Option<RasterView<'_>> {
+        if let Some(buf) = &self.materialized {
+            return Some(buf.as_view());
+        }
+        if let ExprKind::BoundRaster(DataSource::External(backing)) = self.expr.kind() {
+            return Some(backing.as_view());
+        }
+        None
+    }
+
+    /// Add two rasters while attaching an explicit caller `SourceSpan`
+    /// (e.g. a Python frame captured by FFI bindings).
+    pub fn add_with_span(&self, rhs: &Raster, span: Option<SourceSpan>) -> Raster {
+        self.combine_raster_with_span(rhs, |a, b| Expr::new(ExprKind::Add(a, b)), span)
+    }
+
+    /// Multiply two rasters while attaching an explicit caller `SourceSpan`
+    /// (e.g. a Python frame captured by FFI bindings).
+    pub fn mul_with_span(&self, rhs: &Raster, span: Option<SourceSpan>) -> Raster {
+        self.combine_raster_with_span(rhs, |a, b| Expr::new(ExprKind::Mul(a, b)), span)
+    }
+
     pub fn validate(&self) -> std::result::Result<(), ValidationReport> {
         let (graph, _) = bind_with_sources(&self.expr, &HashMap::new());
         match graph.validate() {
@@ -200,6 +222,9 @@ impl Raster {
         if self.materialized.is_some() {
             return Ok(self.clone());
         }
+        if let ExprKind::BoundRaster(DataSource::External(backing)) = self.expr.kind() {
+            return Ok(Raster::from_buffer(backing.as_view().to_buffer()));
+        }
 
         match eval_expr(&self.expr, build_cfg, exec_cfg)? {
             EvalResult::Raster(buf) => Ok(Raster::from_buffer(buf)),
@@ -213,15 +238,28 @@ impl Raster {
 impl Raster {
     #[track_caller]
     fn combine_raster(&self, rhs: &Raster, op: fn(Expr, Expr) -> Expr) -> Raster {
+        self.combine_raster_with_span(rhs, op, Some(SourceSpan::caller()))
+    }
+
+    fn combine_raster_with_span(
+        &self,
+        rhs: &Raster,
+        op: fn(Expr, Expr) -> Expr,
+        span: Option<SourceSpan>,
+    ) -> Raster {
         let error = if let Some(err) = &self.error {
             Some(Arc::clone(err))
         } else if let Some(err) = &rhs.error {
             Some(Arc::clone(err))
         } else {
-            check_grid_compatible(self.grid, rhs.grid).map(Arc::new)
+            check_grid_compatible(self.grid, rhs.grid, span.clone()).map(Arc::new)
         };
 
-        let expr = op(self.expr.clone(), rhs.expr.clone()).with_span(SourceSpan::caller());
+        let raw_expr = op(self.expr.clone(), rhs.expr.clone());
+        let expr = match span {
+            Some(s) => raw_expr.with_span(s),
+            None => raw_expr,
+        };
 
         Raster {
             expr,
@@ -245,8 +283,11 @@ impl Raster {
     }
 }
 
-#[track_caller]
-fn check_grid_compatible(left: GridMeta, right: GridMeta) -> Option<ValidationError> {
+fn check_grid_compatible(
+    left: GridMeta,
+    right: GridMeta,
+    span: Option<SourceSpan>,
+) -> Option<ValidationError> {
     let err_kind = match (left, right) {
         (GridMeta::Concrete(l), GridMeta::Concrete(r)) => {
             if l != r {
@@ -288,10 +329,7 @@ fn check_grid_compatible(left: GridMeta, right: GridMeta) -> Option<ValidationEr
     };
 
     let kind = err_kind?;
-    Some(ValidationError {
-        kind,
-        span: Some(SourceSpan::caller()),
-    })
+    Some(ValidationError { kind, span })
 }
 
 #[derive(Debug, Clone)]
@@ -703,6 +741,14 @@ mod tests {
         let r = Raster::from_backing(Arc::new(TestBacking(buf)));
         assert_eq!(r.shape(), Some((2, 2)));
         assert!(!r.is_materialized());
+        assert_eq!(r.as_view().unwrap().values, &[1.0, 2.0, 3.0, 4.0]);
+
+        let materialized = r.compute()?;
+        assert!(materialized.is_materialized());
+        assert_eq!(
+            materialized.as_buffer().unwrap().values,
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
 
         let s = Scalar::constant(3.0);
         assert_eq!(s.dtype(), DataType::F32);
@@ -711,5 +757,17 @@ mod tests {
         assert!(out.is_materialized());
         assert_eq!(out.as_buffer().unwrap().values, vec![3.0, 6.0, 9.0, 12.0]);
         Ok(())
+    }
+
+    #[test]
+    fn custom_span_and_single_validation_prefix() {
+        let a = Raster::from_slice(&[0.0; 4], (2, 2)).unwrap();
+        let b = Raster::from_slice(&[0.0; 6], (3, 2)).unwrap();
+
+        let bad = a.add_with_span(&b, Some(SourceSpan::new("pipeline.py".to_string(), 42, 0)));
+        let msg = bad.compute().unwrap_err().to_string();
+        assert!(msg.starts_with("validation failed with 1 error(s):"));
+        assert!(!msg.contains("validation failed: validation failed"));
+        assert!(msg.contains("at pipeline.py:42)"));
     }
 }

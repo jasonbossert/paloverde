@@ -125,10 +125,12 @@ def test_from_numpy_zero_copy_modes() -> None:
     assert not r_nocopy.is_materialized
     vals, valid = r_nocopy.to_numpy_parts()
     assert valid is not None
-    np.testing.assert_array_equal(
-        vals, np.array([[1.0, 0.0], [3.0, 4.0]], dtype=np.float32)
-    )
+    np.testing.assert_array_equal(vals, ro)
     np.testing.assert_array_equal(valid, [[True, False], [True, True]])
+    np.testing.assert_array_equal(
+        r_nocopy.to_numpy(nodata=-9999.0),
+        np.array([[1.0, -9999.0], [3.0, 4.0]], dtype=np.float32),
+    )
 
     # copy=True forces an owned materialized copy even for read-only C-contiguous inputs.
     r_copy = from_numpy(ro, copy=True)
@@ -232,3 +234,37 @@ def test_from_numpy_zero_copy_hardening_and_edge_cases() -> None:
         from_numpy(ro_base, valid_mask=np.ones((4,), dtype=bool))
     with pytest.raises(TypeError, match="lazy Raster"):
         from_numpy(r_nomask * 2.0)
+
+    # Zero-copy external leaves are treated as concrete by __array__ and compute().
+    r_ext = from_numpy(ro_base, copy=False)
+    with pytest.raises(TypeError, match=r"to_numpy\(\)"):
+        np.asarray(r_ext)
+    with pytest.raises(TypeError, match="lazy Raster"):
+        np.asarray(r_ext * 2.0)
+    r_ext_mat = r_ext.compute()
+    assert r_ext_mat.is_materialized
+    np.testing.assert_array_equal(r_ext_mat.to_numpy(), ro_base)
+
+
+def test_python_caller_spans_and_error_tainting() -> None:
+    a = from_numpy(np.ones((2, 2), dtype=np.float32))
+    b = from_numpy(np.ones((3, 2), dtype=np.float32))
+    c = from_numpy(np.ones((1, 4), dtype=np.float32))
+
+    bad1 = a + b
+    bad2 = bad1 * 2.0 + c
+
+    with pytest.raises(ValueError) as val_exc:
+        bad2.validate()
+    val_msg = str(val_exc.value)
+    assert "validation failed with 2 error(s):" in val_msg
+    assert "test_handles.py:" in val_msg
+    assert "crates/paloverde-python" not in val_msg
+
+    with pytest.raises(ValueError) as comp_exc:
+        bad2.compute()
+    comp_msg = str(comp_exc.value)
+    assert comp_msg.startswith("validation failed with 1 error(s):")
+    assert "validation failed: validation failed" not in comp_msg
+    assert "test_handles.py:" in comp_msg
+    assert "crates/paloverde-python" not in comp_msg
