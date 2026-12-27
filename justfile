@@ -81,7 +81,7 @@ docs-serve: dev
 release-dry-run:
     cargo publish --workspace --dry-run
     rm -rf dist
-    uv run --with maturin maturin build --release --out dist --all-features
+    uv run --with maturin maturin build --release --out dist
     uv run --with maturin maturin sdist --out dist
     uv run --with twine twine check dist/*
 
