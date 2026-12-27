@@ -26,6 +26,8 @@ class Raster:
     @property
     def dtype(self) -> builtins.str: ...
     @property
+    def layout(self) -> builtins.str: ...
+    @property
     def is_materialized(self) -> builtins.bool:
         r"""
         Whether this raster owns a materialized internal buffer (`False` for lazy

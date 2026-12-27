@@ -127,7 +127,7 @@ pub fn symbolic_scalar(name: String, dtype: &str) -> PyResult<PyScalar> {
 #[pyfunction]
 pub fn to_expr(
     #[gen_stub(override_type(
-        type_repr = "paloverde._paloverde.Raster | paloverde._paloverde.Scalar",
+        type_repr = "_paloverde.Raster | _paloverde.Scalar",
         imports = ("paloverde._paloverde",)
     ))]
     handle: &Bound<'_, PyAny>,

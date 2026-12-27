@@ -138,7 +138,6 @@ def _build_wrapper(
                 raise TypeError(
                     f"@pv.compile function must return a Raster, got {type(traced).__name__}"
                 )
-            traced.validate()
             plan = ir.compile(
                 ir.to_expr(traced),
                 rasters={name: _SENTINEL_SHAPE for name in raster_names},

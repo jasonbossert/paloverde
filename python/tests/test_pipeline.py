@@ -48,6 +48,7 @@ def test_data_bound_compute_respects_config_math_mode_and_public_surface() -> No
         "MathMode",
         "Raster",
         "Scalar",
+        "compile",
         "config",
         "exec_config",
         "from_numpy",

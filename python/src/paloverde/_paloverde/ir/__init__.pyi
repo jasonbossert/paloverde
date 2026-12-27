@@ -12,6 +12,9 @@ __all__ = [
     "compile",
     "lit",
     "raster",
+    "symbolic_raster",
+    "symbolic_scalar",
+    "to_expr",
     "var",
 ]
 
@@ -24,6 +27,12 @@ class CompiledPlan:
         r"""
         Executes the compiled plan against C-contiguous float32 NumPy arrays
         (zero-copy borrowed inside `py.detach`) and optional boolean validity masks.
+        """
+    def run_handles(self, rasters: typing.Mapping[builtins.str, _paloverde.Raster], scalars: typing.Optional[typing.Mapping[builtins.str, builtins.float]] = None) -> _paloverde.Raster:
+        r"""
+        Executes the compiled plan against `Raster` handles and float scalars,
+        materializing any lazy input rasters first using the active config.
+        Returns a materialized `Raster` directly without a NumPy round-trip.
         """
 
 @typing.final
@@ -39,6 +48,21 @@ def compile(expr: Expr, rasters: typing.Mapping[builtins.str, tuple[builtins.int
 def lit(value: builtins.float) -> Expr: ...
 
 def raster(name: builtins.str) -> Expr: ...
+
+def symbolic_raster(name: builtins.str, dtype: builtins.str = 'float32', layout: builtins.str = 'row_major') -> _paloverde.Raster:
+    r"""
+    Construct a symbolic `Raster` handle for tracing inside `@pv.compile`.
+    """
+
+def symbolic_scalar(name: builtins.str, dtype: builtins.str = 'float32') -> _paloverde.Scalar:
+    r"""
+    Construct a symbolic `Scalar` handle for tracing inside `@pv.compile`.
+    """
+
+def to_expr(handle: _paloverde.Raster | _paloverde.Scalar) -> Expr:
+    r"""
+    Extract the underlying symbolic `Expr` from a `Raster` or `Scalar` handle.
+    """
 
 def var(name: builtins.str) -> Expr: ...
 
