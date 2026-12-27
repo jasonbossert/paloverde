@@ -11,19 +11,29 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use crate::config::active_configs;
 use crate::numpy_io::{PyRasterOutput, view_to_numpy_filled, view_to_numpy_parts};
-use crate::{dtype_name, layout_name, to_py_err};
+use crate::{dtype_name, extract_f32_non_bool, layout_name, to_py_err};
 
 #[derive(Clone, Copy)]
-enum BinaryOp {
+pub(crate) enum BinaryOp {
     Add,
     Mul,
 }
 
 impl BinaryOp {
-    fn expr_fn(self) -> fn(Expr, Expr) -> Expr {
+    pub(crate) fn expr_fn(self) -> fn(Expr, Expr) -> Expr {
         match self {
             BinaryOp::Add => |a, b| a + b,
             BinaryOp::Mul => |a, b| a * b,
+        }
+    }
+
+    pub(crate) fn apply<L, R, O>(self, lhs: L, rhs: R) -> O
+    where
+        L: std::ops::Add<R, Output = O> + std::ops::Mul<R, Output = O>,
+    {
+        match self {
+            BinaryOp::Add => lhs + rhs,
+            BinaryOp::Mul => lhs * rhs,
         }
     }
 }
@@ -54,18 +64,16 @@ impl PyScalar {
         reversed: bool,
     ) -> PyResult<Py<PyAny>> {
         let inner = if let Ok(s) = other.extract::<PyRef<'_, PyScalar>>() {
-            match (op, reversed) {
-                (BinaryOp::Add, false) => &self.inner + &s.inner,
-                (BinaryOp::Add, true) => &s.inner + &self.inner,
-                (BinaryOp::Mul, false) => &self.inner * &s.inner,
-                (BinaryOp::Mul, true) => &s.inner * &self.inner,
+            if reversed {
+                op.apply(&s.inner, &self.inner)
+            } else {
+                op.apply(&self.inner, &s.inner)
             }
-        } else if let Ok(v) = other.extract::<f32>() {
-            match (op, reversed) {
-                (BinaryOp::Add, false) => &self.inner + v,
-                (BinaryOp::Add, true) => v + &self.inner,
-                (BinaryOp::Mul, false) => &self.inner * v,
-                (BinaryOp::Mul, true) => v * &self.inner,
+        } else if let Some(v) = extract_f32_non_bool(other) {
+            if reversed {
+                op.apply(v, &self.inner)
+            } else {
+                op.apply(&self.inner, v)
             }
         } else {
             return Ok(py.NotImplemented());
@@ -174,18 +182,16 @@ impl PyRaster {
             self.inner
                 .combine_with_span(&r.inner, op.expr_fn(), py_caller_span(py))
         } else if let Ok(s) = other.extract::<PyRef<'_, PyScalar>>() {
-            match (op, reversed) {
-                (BinaryOp::Add, false) => &self.inner + &s.inner,
-                (BinaryOp::Add, true) => &s.inner + &self.inner,
-                (BinaryOp::Mul, false) => &self.inner * &s.inner,
-                (BinaryOp::Mul, true) => &s.inner * &self.inner,
+            if reversed {
+                op.apply(&s.inner, &self.inner)
+            } else {
+                op.apply(&self.inner, &s.inner)
             }
-        } else if let Ok(v) = other.extract::<f32>() {
-            match (op, reversed) {
-                (BinaryOp::Add, false) => &self.inner + v,
-                (BinaryOp::Add, true) => v + &self.inner,
-                (BinaryOp::Mul, false) => &self.inner * v,
-                (BinaryOp::Mul, true) => v * &self.inner,
+        } else if let Some(v) = extract_f32_non_bool(other) {
+            if reversed {
+                op.apply(v, &self.inner)
+            } else {
+                op.apply(&self.inner, v)
             }
         } else {
             return Ok(py.NotImplemented());

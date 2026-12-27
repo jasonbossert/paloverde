@@ -14,6 +14,7 @@ use paloverde::error::PaloverdeError;
 use paloverde::ir::semantic::{DataType, Layout};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyBool;
 use pyo3_stub_gen::define_stub_info_gatherer;
 
 use config::PyMathMode;
@@ -23,6 +24,14 @@ use plan::{_compile_traced, _symbolic_raster_like, _symbolic_scalar_like};
 
 pub(crate) fn to_py_err(err: PaloverdeError) -> PyErr {
     PyValueError::new_err(err.to_string())
+}
+
+/// Extract an `f32` from a Python numeric scalar while rejecting `bool`.
+pub(crate) fn extract_f32_non_bool(obj: &Bound<'_, PyAny>) -> Option<f32> {
+    if obj.is_instance_of::<PyBool>() {
+        return None;
+    }
+    obj.extract::<f32>().ok()
 }
 
 pub(crate) fn dtype_name(dtype: DataType) -> &'static str {
