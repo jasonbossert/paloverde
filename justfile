@@ -4,7 +4,12 @@ default:
 
 # Regenerate .pyi type stubs from Rust
 stubs:
-    uv run --no-sync sh -c 'PYTHONHOME=$(python -c "import sys; print(sys.base_prefix)"); export PYTHONHOME; export LD_LIBRARY_PATH="${PYTHONHOME}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; cargo run --bin stub_gen --all-features'
+    #!/usr/bin/env sh
+    set -eu
+    PYTHONHOME=$(uv run --no-sync python -c "import sys; print(sys.base_prefix)")
+    export PYTHONHOME
+    export LD_LIBRARY_PATH="${PYTHONHOME}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    uv run --no-sync cargo run --bin stub_gen --all-features
 
 # Rebuild the Rust extension in editable mode via uv
 build:
@@ -22,28 +27,51 @@ check:
 # Run full pipeline: stubs -> build -> typecheck -> tests
 all: dev check
 
-# Run Rust CI checks (fmt, clippy, tests with -Dwarnings)
-ci-rust:
-    RUSTFLAGS="-Dwarnings" cargo fmt --all -- --check
+# Check Rust formatting
+fmt:
+    cargo fmt --all -- --check
+
+# Run Clippy with warnings denied
+clippy:
     RUSTFLAGS="-Dwarnings" cargo clippy --workspace --all-targets --all-features --exclude paloverde-python
+
+# Run Rust tests with warnings denied
+test-rust:
     RUSTFLAGS="-Dwarnings" cargo test --workspace --all-features --exclude paloverde-python
 
-# Run Python CI checks (sync, ruff, stubs diff, ty, pytest)
-ci-python:
+# Run Rust CI checks (fmt, clippy, tests with -Dwarnings)
+ci-rust: fmt clippy test-rust
+
+# Sync Python dependencies and build extension with all groups and extras
+sync-python:
     uv sync --all-groups --all-extras
+
+# Run Ruff lint and format checks
+lint-python:
     uv run --no-sync ruff check
     uv run --no-sync ruff format --check
-    just stubs
+
+# Verify committed .pyi stubs match generated output
+check-stubs: stubs
     git diff --exit-code -- python/src/paloverde/_paloverde/
+
+# Run Python type checks and tests
+test-python:
     uv run --no-sync ty check
     uv run --no-sync pytest
 
-# Run all CI and documentation checks locally
-ci: ci-rust ci-python docs
+# Run Python CI checks (sync, ruff, stubs diff, ty, pytest)
+ci-python: sync-python lint-python check-stubs test-python
 
-# Build documentation with Zensical
-docs: dev
+# Build documentation site without rebuilding the extension
+docs-build:
     uv run --group docs zensical build --clean
+
+# Run all CI and documentation checks locally (builds extension and stubs once)
+ci: ci-rust ci-python docs-build
+
+# Build documentation with Zensical (regenerates stubs and rebuilds extension first)
+docs: dev docs-build
 
 # Serve documentation locally with live reload
 docs-serve: dev
