@@ -2,6 +2,10 @@
 default:
     @just --list
 
+# Configure git to use the repository's hooks
+setup-hooks:
+    git config core.hooksPath .githooks
+
 # Regenerate .pyi type stubs from Rust
 stubs:
     #!/usr/bin/env sh
