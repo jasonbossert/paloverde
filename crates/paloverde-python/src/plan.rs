@@ -7,8 +7,9 @@ use paloverde::Raster;
 use paloverde::bind::bind;
 use paloverde::compile::{CompiledPlan, compile_plan};
 use paloverde::config::{BuildConfig, ExecConfig};
-use paloverde::execute::{execute_compiled, execute_compiled_handles};
-use paloverde::ir::physical::OutputTarget;
+use paloverde::error::PaloverdeError;
+use paloverde::execute::execute_compiled;
+use paloverde::ir::physical::{BufferRole, OutputTarget};
 use paloverde::ir::semantic::{
     DataType, GridSpec, Layout, MathMode, MetadataBinding, ScalarMetadata,
 };
@@ -137,9 +138,17 @@ impl PyCompiledPlan {
         scalars: Option<HashMap<String, f32>>,
     ) -> PyResult<PyRaster> {
         let scalars = scalars.unwrap_or_default();
-        let handles: Vec<(String, Raster)> = rasters
-            .into_iter()
-            .map(|(name, r)| (name, r.inner.clone()))
+        let handles: Vec<(String, Raster)> = self
+            .inner
+            .plan
+            .buffers
+            .iter()
+            .filter_map(|role| match role {
+                BufferRole::Input { name, .. } => {
+                    rasters.get(name).map(|r| (name.clone(), r.inner.clone()))
+                }
+                _ => None,
+            })
             .collect();
 
         let needs_compute = handles.iter().any(|(_, r)| r.as_view().is_none());
@@ -150,8 +159,33 @@ impl PyCompiledPlan {
         };
 
         let inner = py
-            .detach(|| {
-                execute_compiled_handles(&self.inner, &handles, &scalars, &build_cfg, &exec_cfg)
+            .detach(move || {
+                let mut materialized = Vec::with_capacity(handles.len());
+                for (name, r) in handles {
+                    let ready = if r.as_view().is_some() {
+                        r
+                    } else {
+                        r.compute_with_config(&build_cfg, &exec_cfg)?
+                    };
+                    materialized.push((name, ready));
+                }
+
+                let mut rt_inputs: HashMap<String, RuntimeValue<'_>> =
+                    HashMap::with_capacity(materialized.len() + scalars.len());
+                for (name, r) in &materialized {
+                    let view = r.as_view().ok_or_else(|| {
+                        PaloverdeError::Execution(format!(
+                            "raster `{name}` could not be materialized into a readable buffer"
+                        ))
+                    })?;
+                    rt_inputs.insert(name.clone(), RuntimeValue::Raster(view));
+                }
+                for (name, val) in &scalars {
+                    rt_inputs.insert(name.clone(), RuntimeValue::ScalarF32(*val));
+                }
+
+                let out_buf = execute_compiled(&self.inner, &rt_inputs)?.into_raster()?;
+                Ok::<Raster, PaloverdeError>(Raster::from_buffer(out_buf))
             })
             .map_err(to_py_err)?;
 
