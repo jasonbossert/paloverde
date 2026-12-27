@@ -1,16 +1,13 @@
-from ._paloverde import CompiledPlan, MathMode, compile, ir
-from ._paloverde.ir import Expr, lit, raster, var
+from ._paloverde import MathMode, Raster, Scalar, compile, from_numpy, ir
 from .config import config, exec_config
 
 __all__ = [
-    "CompiledPlan",
-    "Expr",
     "MathMode",
+    "Raster",
+    "Scalar",
     "compile",
     "config",
     "exec_config",
+    "from_numpy",
     "ir",
-    "lit",
-    "raster",
-    "var",
 ]

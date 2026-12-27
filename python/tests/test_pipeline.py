@@ -4,8 +4,41 @@ import pytest
 import paloverde as pv
 
 
+def test_data_bound_raster_pipeline_end_to_end() -> None:
+    dem_arr = np.array([[1.0, 2.0], [99.0, 4.0]], dtype=np.float32)
+    dem_mask = np.array([[True, True], [False, True]], dtype=bool)
+    bias_arr = np.array([[0.5, 1.0], [2.0, -1.0]], dtype=np.float32)
+
+    dem = pv.from_numpy(dem_arr, valid_mask=dem_mask, name="dem")
+    bias = pv.from_numpy(bias_arr, name="bias")
+
+    shared = dem * 2.0 + bias
+    expr = shared * shared
+
+    with pv.config(math_mode=pv.MathMode.Strict), pv.exec_config(tile_size=(32, 32)):
+        out = expr.compute()
+
+    vals, out_mask = out.to_numpy_parts()
+    assert vals.dtype == np.float32
+    assert out_mask is not None
+    assert out_mask.dtype == bool
+    np.testing.assert_array_equal(
+        vals, np.array([[6.25, 25.0], [0.0, 49.0]], dtype=np.float32)
+    )
+    np.testing.assert_array_equal(out_mask, dem_mask)
+
+    filled = out.to_numpy(nodata=-9999.0)
+    np.testing.assert_array_equal(
+        filled, np.array([[6.25, 25.0], [-9999.0, 49.0]], dtype=np.float32)
+    )
+
+    masked = out.to_masked_array()
+    assert np.ma.isMaskedArray(masked)
+    np.testing.assert_array_equal(masked.mask, ~dem_mask)
+
+
 def test_e2e_raster_pipeline_with_masks_and_polymorphic_shapes() -> None:
-    shared = pv.raster("dem") * pv.var("scale") + pv.raster("bias")
+    shared = pv.ir.raster("dem") * pv.ir.var("scale") + pv.ir.raster("bias")
     expr = shared * shared
 
     plan = pv.compile(
@@ -44,7 +77,7 @@ def test_e2e_raster_pipeline_with_masks_and_polymorphic_shapes() -> None:
 
 
 def test_fast_mode_and_error_handling() -> None:
-    expr = (pv.raster("a") * 1.0 + 0.0) + pv.lit(2.0)
+    expr = (pv.ir.raster("a") * 1.0 + 0.0) + pv.ir.lit(2.0)
     plan = pv.compile(expr, rasters={"a": (2, 3)}, math_mode=pv.MathMode.Fast)
 
     a = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
@@ -58,8 +91,8 @@ def test_fast_mode_and_error_handling() -> None:
 
     # Deferred validation catches unbound symbols.
     with pytest.raises(ValueError, match="unbound symbol"):
-        _ = pv.compile(pv.raster("missing"), rasters={})
+        _ = pv.compile(pv.ir.raster("missing"), rasters={})
 
     # Scalar-only expressions are rejected at compile time.
     with pytest.raises(ValueError, match="scalar-only"):
-        _ = pv.compile(pv.var("x") + 1.0, rasters={}, scalars=["x"])
+        _ = pv.compile(pv.ir.var("x") + 1.0, rasters={}, scalars=["x"])
