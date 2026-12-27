@@ -53,6 +53,10 @@ def test_exec_config_validation() -> None:
         with pv.exec_config(tile_size=(0, 64)):
             pass
 
+    with pytest.raises(ValueError, match="tile_size"):
+        with pv.exec_config(tile_size=(64,)):  # ty: ignore[invalid-argument-type]
+            pass
+
     with pytest.raises(ValueError, match="threads"):
         with pv.exec_config(threads=0):
             pass
@@ -60,6 +64,37 @@ def test_exec_config_validation() -> None:
     with pytest.raises(ValueError, match="memory_limit"):
         with pv.exec_config(memory_limit=-1):
             pass
+
+    # Invalid types fail eagerly when entering the context manager.
+    with pytest.raises(TypeError, match="math_mode"):
+        with pv.config(math_mode="fast"):  # ty: ignore[invalid-argument-type]
+            pass
+
+    with pytest.raises(TypeError, match="tile_size"):
+        with pv.exec_config(tile_size=(32.5, 32.5)):  # ty: ignore[invalid-argument-type]
+            pass
+
+    with pytest.raises(TypeError, match="tile_size"):
+        with pv.exec_config(tile_size=(True, 64)):
+            pass
+
+    with pytest.raises(TypeError, match="threads"):
+        with pv.exec_config(threads=True):
+            pass
+
+    with pytest.raises(TypeError, match="memory_limit"):
+        with pv.exec_config(memory_limit=1.5):  # ty: ignore[invalid-argument-type]
+            pass
+
+
+def test_exec_config_explicit_none_resets_nested_knobs() -> None:
+    with pv.exec_config(tile_size=(32, 32), threads=4, memory_limit=1024) as outer:
+        with pv.exec_config(threads=None, memory_limit=None) as inner:
+            assert inner == ExecConfig(
+                tile_size=(32, 32), threads=None, memory_limit=None
+            )
+            assert current_exec_config() == inner
+        assert current_exec_config() == outer
 
 
 def test_config_is_thread_isolated() -> None:
