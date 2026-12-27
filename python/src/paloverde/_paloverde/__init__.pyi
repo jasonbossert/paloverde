@@ -6,14 +6,12 @@ import enum
 import numpy
 import numpy.typing
 import typing
+from . import ir
 __all__ = [
     "CompiledPlan",
-    "Expr",
     "MathMode",
     "compile",
-    "lit",
-    "raster",
-    "var",
+    "ir",
 ]
 
 @typing.final
@@ -28,25 +26,9 @@ class CompiledPlan:
         """
 
 @typing.final
-class Expr:
-    r"""
-    Lazy expression DAG handle (`unsendable` because `Expr` wraps `Rc<ExprKind>`).
-    """
-    def __add__(self, rhs: typing.Any) -> Expr: ...
-    def __radd__(self, lhs: typing.Any) -> Expr: ...
-    def __mul__(self, rhs: typing.Any) -> Expr: ...
-    def __rmul__(self, lhs: typing.Any) -> Expr: ...
-
-@typing.final
 class MathMode(enum.Enum):
     Strict = ...
     Fast = ...
 
-def compile(expr: Expr, rasters: typing.Mapping[builtins.str, tuple[builtins.int, builtins.int]], scalars: typing.Optional[typing.Sequence[builtins.str]] = None, math_mode: MathMode = MathMode.Strict) -> CompiledPlan: ...
-
-def lit(value: builtins.float) -> Expr: ...
-
-def raster(name: builtins.str) -> Expr: ...
-
-def var(name: builtins.str) -> Expr: ...
+def compile(expr: ir.Expr, rasters: typing.Mapping[builtins.str, tuple[builtins.int, builtins.int]], scalars: typing.Optional[typing.Sequence[builtins.str]] = None, math_mode: MathMode = MathMode.Strict) -> CompiledPlan: ...
 

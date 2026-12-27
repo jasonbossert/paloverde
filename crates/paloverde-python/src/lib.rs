@@ -124,14 +124,8 @@ fn raster_buffer_to_numpy(py: Python<'_>, buf: RasterBuffer) -> PyResult<PyRaste
     Ok((out_arr.unbind(), out_mask))
 }
 
-/// Lazy expression DAG handle (`unsendable` because `Expr` wraps `Rc<ExprKind>`).
 #[gen_stub_pyclass]
-#[pyclass(
-    name = "Expr",
-    module = "paloverde._paloverde",
-    unsendable,
-    from_py_object
-)]
+#[pyclass(name = "Expr", module = "paloverde._paloverde.ir", from_py_object)]
 #[derive(Clone)]
 pub struct PyExpr {
     inner: Expr,
@@ -238,7 +232,7 @@ impl PyCompiledPlan {
     }
 }
 
-#[gen_stub_pyfunction]
+#[gen_stub_pyfunction(module = "paloverde._paloverde.ir")]
 #[pyfunction]
 pub fn var(name: String) -> PyExpr {
     PyExpr {
@@ -246,7 +240,7 @@ pub fn var(name: String) -> PyExpr {
     }
 }
 
-#[gen_stub_pyfunction]
+#[gen_stub_pyfunction(module = "paloverde._paloverde.ir")]
 #[pyfunction]
 pub fn raster(name: String) -> PyExpr {
     PyExpr {
@@ -254,7 +248,7 @@ pub fn raster(name: String) -> PyExpr {
     }
 }
 
-#[gen_stub_pyfunction]
+#[gen_stub_pyfunction(module = "paloverde._paloverde.ir")]
 #[pyfunction]
 pub fn lit(value: f32) -> PyExpr {
     PyExpr {
@@ -299,14 +293,25 @@ pub fn compile(
     Ok(PyCompiledPlan { inner: compiled })
 }
 
+fn register_ir_submodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    let ir_mod = PyModule::new(py, "ir")?;
+    ir_mod.add_class::<PyExpr>()?;
+    ir_mod.add_function(wrap_pyfunction!(var, &ir_mod)?)?;
+    ir_mod.add_function(wrap_pyfunction!(raster, &ir_mod)?)?;
+    ir_mod.add_function(wrap_pyfunction!(lit, &ir_mod)?)?;
+    m.add_submodule(&ir_mod)?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item("paloverde._paloverde.ir", &ir_mod)?;
+    Ok(())
+}
+
 #[pymodule]
 fn _paloverde(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyExpr>()?;
+    register_ir_submodule(m)?;
     m.add_class::<PyMathMode>()?;
     m.add_class::<PyCompiledPlan>()?;
-    m.add_function(wrap_pyfunction!(var, m)?)?;
-    m.add_function(wrap_pyfunction!(raster, m)?)?;
-    m.add_function(wrap_pyfunction!(lit, m)?)?;
     m.add_function(wrap_pyfunction!(compile, m)?)?;
 
     Ok(())
