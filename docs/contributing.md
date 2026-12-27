@@ -21,3 +21,15 @@ just docs
 # Serve documentation with live reload
 just docs-serve
 ```
+
+## Git Hooks
+
+Enable the repository's git hooks to catch issues before pushing:
+
+```bash
+just setup-hooks
+```
+
+- **`pre-commit`**: runs `just fmt` to verify Rust formatting.
+- **`pre-push`**: runs `just ci` to execute all Rust, Python, stub, and documentation checks.
+

@@ -5,20 +5,30 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-Dwarnings"
 
 jobs:
   # 1. Rust formatting, linting, and unit/integration tests
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       matrix:
         os: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') || fromJSON('["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v6
+
+      - name: Install just
+        uses: extractions/setup-just@v3
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -32,24 +42,28 @@ jobs:
 
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
-        run: cargo fmt --all -- --check
+        run: just fmt
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --all-features --exclude paloverde-python
+        run: just clippy
 
       - name: Run Rust tests
-        run: cargo test --workspace --all-features --exclude paloverde-python
+        run: just test-rust
 
   # 2. Build Python extension, verify .pyi stubs, lint/format, typecheck, and test
   python:
     name: Python (${{ matrix.os }} / Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       matrix:
         os: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') || fromJSON('["ubuntu-latest"]') }}
         python-version: ["3.13"]
     steps:
       - uses: actions/checkout@v6
+
+      - name: Install just
+        uses: extractions/setup-just@v3
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -66,25 +80,15 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies & build extension
-        run: uv sync --all-groups --all-extras
+        run: just sync-python
 
       - name: Run Ruff linter and format check
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
-        run: |
-          uv run --no-sync ruff check
-          uv run --no-sync ruff format --check
+        run: just lint-python
 
       - name: Verify .pyi stubs are up to date
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
-        run: |
-          PYTHONHOME=$(uv run --no-sync python -c "import sys; print(sys.base_prefix)")
-          export PYTHONHOME
-          export LD_LIBRARY_PATH="${PYTHONHOME}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          uv run --no-sync cargo run --bin stub_gen --all-features
-          git diff --exit-code -- python/src/paloverde/_paloverde/
+        run: just check-stubs
 
-      - name: Run ty
-        run: uv run --no-sync ty check
-
-      - name: Run pytest
-        run: uv run --no-sync pytest
+      - name: Run ty and pytest
+        run: just test-python
