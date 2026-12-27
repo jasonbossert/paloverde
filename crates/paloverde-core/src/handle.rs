@@ -170,6 +170,10 @@ impl Raster {
         self.materialized.as_deref()
     }
 
+    pub fn expr(&self) -> &Expr {
+        &self.expr
+    }
+
     pub fn as_view(&self) -> Option<RasterView<'_>> {
         if let Some(buf) = &self.materialized {
             return Some(buf.as_view());
@@ -346,6 +350,10 @@ impl Scalar {
 
     pub fn dtype(&self) -> DataType {
         self.data_type
+    }
+
+    pub fn expr(&self) -> &Expr {
+        &self.expr
     }
 
     pub fn item(&self) -> Result<Option<f32>> {
