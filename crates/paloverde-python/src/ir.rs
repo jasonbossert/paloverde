@@ -4,16 +4,15 @@ use paloverde::ir::ast::{Expr, lit as rs_lit, raster as rs_raster, var as rs_var
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 
+use crate::extract_f32_non_bool;
+use crate::handles::BinaryOp;
 use crate::plan::{PyCompiledPlan, compile};
 
 fn extract_expr_or_lit(obj: &Bound<'_, PyAny>) -> Option<Expr> {
     if let Ok(e) = obj.extract::<PyRef<'_, PyExpr>>() {
         return Some(e.inner.clone());
     }
-    if let Ok(v) = obj.extract::<f32>() {
-        return Some(rs_lit(v));
-    }
-    None
+    extract_f32_non_bool(obj).map(rs_lit)
 }
 
 #[gen_stub_pyclass]
@@ -28,16 +27,16 @@ impl PyExpr {
         &self,
         py: Python<'_>,
         other: &Bound<'_, PyAny>,
-        op: fn(Expr, Expr) -> Expr,
+        op: BinaryOp,
         reversed: bool,
     ) -> PyResult<Py<PyAny>> {
         let Some(rhs) = extract_expr_or_lit(other) else {
             return Ok(py.NotImplemented());
         };
         let inner = if reversed {
-            op(rhs, self.inner.clone())
+            op.apply(rhs, self.inner.clone())
         } else {
-            op(self.inner.clone(), rhs)
+            op.apply(self.inner.clone(), rhs)
         };
         Py::new(py, PyExpr { inner }).map(Py::into_any)
     }
@@ -52,22 +51,22 @@ impl PyExpr {
 
     #[gen_stub(override_return_type(type_repr = "Expr"))]
     fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.binary_op(py, rhs, |a, b| a + b, false)
+        self.binary_op(py, rhs, BinaryOp::Add, false)
     }
 
     #[gen_stub(override_return_type(type_repr = "Expr"))]
     fn __radd__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.binary_op(py, lhs, |a, b| a + b, true)
+        self.binary_op(py, lhs, BinaryOp::Add, true)
     }
 
     #[gen_stub(override_return_type(type_repr = "Expr"))]
     fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.binary_op(py, rhs, |a, b| a * b, false)
+        self.binary_op(py, rhs, BinaryOp::Mul, false)
     }
 
     #[gen_stub(override_return_type(type_repr = "Expr"))]
     fn __rmul__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.binary_op(py, lhs, |a, b| a * b, true)
+        self.binary_op(py, lhs, BinaryOp::Mul, true)
     }
 }
 

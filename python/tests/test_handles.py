@@ -317,6 +317,16 @@ def test_numpy_scalar_interop_not_implemented_and_array_kwargs() -> None:
     with pytest.raises(TypeError, match="unsupported operand type"):
         _ = pv.ir.raster("x") + "bad"  # type: ignore[operator]
 
+    # Python bool is rejected rather than silently coerced to float.
+    with pytest.raises(TypeError, match="unsupported operand type"):
+        _ = r + True
+    with pytest.raises(TypeError, match="unsupported operand type"):
+        _ = True + r
+    with pytest.raises(TypeError, match="unsupported operand type"):
+        _ = s * False
+    with pytest.raises(TypeError, match="unsupported operand type"):
+        _ = pv.ir.raster("x") + True
+
     # NumPy 2.x __array__(dtype=..., copy=...) kwargs reach the intended guard errors.
     with pytest.raises(TypeError, match="lazy Raster"):
         np.array(r * 2.0, dtype=np.float32, copy=True)

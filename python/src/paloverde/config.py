@@ -9,9 +9,10 @@ and never invalidate compiled plans.
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import TypeVar
 
 from ._paloverde import MathMode
 
@@ -23,6 +24,8 @@ __all__ = [
     "current_exec_config",
     "exec_config",
 ]
+
+T = TypeVar("T")
 
 _DEFAULT_TILE_SIZE: tuple[int, int] = (64, 64)
 
@@ -103,26 +106,29 @@ def current_exec_config() -> ExecConfig:
 
 
 @contextmanager
-def config(*, math_mode: MathMode | None = None) -> Generator[BuildConfig, None, None]:
+def _scoped(var: ContextVar[T], value: T) -> Generator[T, None, None]:
+    token = var.set(value)
+    try:
+        yield value
+    finally:
+        var.reset(token)
+
+
+def config(*, math_mode: MathMode | None = None) -> AbstractContextManager[BuildConfig]:
     """Temporarily override semantic build settings in the current context."""
     prev = current_build_config()
     nxt = BuildConfig(
         math_mode=prev.math_mode if math_mode is None else math_mode,
     )
-    token = _build_config.set(nxt)
-    try:
-        yield nxt
-    finally:
-        _build_config.reset(token)
+    return _scoped(_build_config, nxt)
 
 
-@contextmanager
 def exec_config(
     *,
     tile_size: tuple[int, int] | None = None,
     threads: int | None | _UnsetType = _UNSET,
     memory_limit: int | None | _UnsetType = _UNSET,
-) -> Generator[ExecConfig, None, None]:
+) -> AbstractContextManager[ExecConfig]:
     """Temporarily override runtime execution settings in the current context.
 
     Omitted parameters inherit from the enclosing ``exec_config``; passing
@@ -137,8 +143,4 @@ def exec_config(
             prev.memory_limit if isinstance(memory_limit, _UnsetType) else memory_limit
         ),
     )
-    token = _exec_config.set(nxt)
-    try:
-        yield nxt
-    finally:
-        _exec_config.reset(token)
+    return _scoped(_exec_config, nxt)

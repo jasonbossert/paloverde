@@ -25,6 +25,11 @@ class CompiledPlan:
         Executes the compiled plan against C-contiguous float32 NumPy arrays
         (zero-copy borrowed inside `py.detach`) and optional boolean validity masks.
         """
+    def _run_handles(self, rasters: typing.Mapping[builtins.str, _paloverde.Raster], scalars: typing.Optional[typing.Mapping[builtins.str, builtins.float]] = None) -> _paloverde.Raster:
+        r"""
+        Internal: executes the compiled plan against `Raster` handles and float scalars,
+        materializing any lazy input rasters first using the active config.
+        """
 
 @typing.final
 class Expr:
