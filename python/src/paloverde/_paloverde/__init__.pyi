@@ -33,6 +33,7 @@ class Raster:
     r"""
     Lazy, immutable, `Arc`-backed 2D raster handle.
     """
+    __array_ufunc__: typing.Optional[None] = None
     @property
     def shape(self) -> typing.Optional[tuple[builtins.int, builtins.int]]: ...
     @property
@@ -68,13 +69,14 @@ class Raster:
     def __mul__(self, rhs: typing.Any) -> Raster: ...
     def __rmul__(self, lhs: typing.Any) -> Raster: ...
     def __bool__(self) -> builtins.bool: ...
-    def __array__(self, dtype: typing.Optional[typing.Any] = None, copy: typing.Optional[builtins.bool] = None) -> typing.Any: ...
+    def __array__(self, dtype: typing.Optional[typing.Any] = None, copy: typing.Optional[typing.Any] = None) -> typing.Any: ...
 
 @typing.final
 class Scalar:
     r"""
     Lazy typed handle to a scalar value, parameter, or reduction result.
     """
+    __array_ufunc__: typing.Optional[None] = None
     @property
     def dtype(self) -> builtins.str: ...
     @staticmethod

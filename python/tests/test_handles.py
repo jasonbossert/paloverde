@@ -20,7 +20,7 @@ def test_scalar_constant_arithmetic_and_item() -> None:
     assert expr.dtype == "float32"
     assert expr.item() == 28.0
 
-    with pytest.raises(TypeError, match="expected Raster, Scalar, or float"):
+    with pytest.raises(TypeError, match="unsupported operand type"):
         _ = s + "bad"  # type: ignore[operator]
 
 
@@ -268,3 +268,37 @@ def test_python_caller_spans_and_error_tainting() -> None:
     assert "validation failed: validation failed" not in comp_msg
     assert "test_handles.py:" in comp_msg
     assert "crates/paloverde-python" not in comp_msg
+
+
+def test_numpy_scalar_interop_not_implemented_and_array_kwargs() -> None:
+    arr = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    r = from_numpy(arr)
+    s = Scalar.constant(3.0)
+
+    # Reflected NumPy scalars work via __array_ufunc__ = None.
+    np.testing.assert_array_equal((np.float32(2.0) + r).to_numpy(), arr + 2.0)
+    np.testing.assert_array_equal((np.float64(2.0) * r).to_numpy(), arr * 2.0)
+    np.testing.assert_array_equal((2 + r).to_numpy(), arr + 2.0)
+    assert (np.float32(2.0) + s).item() == 5.0
+    assert (np.float64(2.0) * s).item() == 6.0
+
+    # Returning NotImplemented allows right-hand operands to handle reflected ops.
+    class CustomRight:
+        def __radd__(self, other: object) -> tuple[str, object]:
+            return ("radd", other)
+
+        def __rmul__(self, other: object) -> tuple[str, object]:
+            return ("rmul", other)
+
+    assert r + CustomRight() == ("radd", r)
+    assert s * CustomRight() == ("rmul", s)
+
+    # Symbolic Expr also raises TypeError (not ValueError) for unsupported operands.
+    with pytest.raises(TypeError, match="unsupported operand type"):
+        _ = pv.ir.raster("x") + "bad"  # type: ignore[operator]
+
+    # NumPy 2.x __array__(dtype=..., copy=...) kwargs reach the intended guard errors.
+    with pytest.raises(TypeError, match="lazy Raster"):
+        np.array(r * 2.0, dtype=np.float32, copy=True)
+    with pytest.raises(TypeError, match=r"to_numpy\(\)"):
+        np.array(r, dtype=np.float32, copy=False)

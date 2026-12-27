@@ -67,14 +67,14 @@ fn active_exec_config(py: Python<'_>) -> PyResult<ExecConfig> {
     })
 }
 
-fn extract_expr_or_lit(obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
+fn extract_expr_or_lit(obj: &Bound<'_, PyAny>) -> Option<Expr> {
     if let Ok(e) = obj.extract::<PyRef<'_, PyExpr>>() {
-        return Ok(e.inner.clone());
+        return Some(e.inner.clone());
     }
     if let Ok(v) = obj.extract::<f32>() {
-        return Ok(rs_lit(v));
+        return Some(rs_lit(v));
     }
-    Err(PyValueError::new_err("expected Expr or float operand"))
+    None
 }
 
 fn require_c_contiguous<'py, T: Element>(
@@ -174,28 +174,64 @@ pub struct PyExpr {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyExpr {
-    fn __add__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-        Ok(PyExpr {
-            inner: self.inner.clone() + extract_expr_or_lit(rhs)?,
-        })
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const __array_ufunc__: Option<()> = None;
+
+    #[gen_stub(override_return_type(type_repr = "Expr"))]
+    fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        match extract_expr_or_lit(rhs) {
+            Some(r) => Py::new(
+                py,
+                PyExpr {
+                    inner: self.inner.clone() + r,
+                },
+            )
+            .map(Py::into_any),
+            None => Ok(py.NotImplemented()),
+        }
     }
 
-    fn __radd__(&self, lhs: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-        Ok(PyExpr {
-            inner: extract_expr_or_lit(lhs)? + self.inner.clone(),
-        })
+    #[gen_stub(override_return_type(type_repr = "Expr"))]
+    fn __radd__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        match extract_expr_or_lit(lhs) {
+            Some(l) => Py::new(
+                py,
+                PyExpr {
+                    inner: l + self.inner.clone(),
+                },
+            )
+            .map(Py::into_any),
+            None => Ok(py.NotImplemented()),
+        }
     }
 
-    fn __mul__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-        Ok(PyExpr {
-            inner: self.inner.clone() * extract_expr_or_lit(rhs)?,
-        })
+    #[gen_stub(override_return_type(type_repr = "Expr"))]
+    fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        match extract_expr_or_lit(rhs) {
+            Some(r) => Py::new(
+                py,
+                PyExpr {
+                    inner: self.inner.clone() * r,
+                },
+            )
+            .map(Py::into_any),
+            None => Ok(py.NotImplemented()),
+        }
     }
 
-    fn __rmul__(&self, lhs: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-        Ok(PyExpr {
-            inner: extract_expr_or_lit(lhs)? * self.inner.clone(),
-        })
+    #[gen_stub(override_return_type(type_repr = "Expr"))]
+    fn __rmul__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        match extract_expr_or_lit(lhs) {
+            Some(l) => Py::new(
+                py,
+                PyExpr {
+                    inner: l * self.inner.clone(),
+                },
+            )
+            .map(Py::into_any),
+            None => Ok(py.NotImplemented()),
+        }
     }
 }
 
@@ -253,6 +289,10 @@ impl PyScalar {
         py.detach(|| self.inner.item()).map_err(to_py_err)
     }
 
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const __array_ufunc__: Option<()> = None;
+
     fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
             return Py::new(
@@ -281,9 +321,7 @@ impl PyScalar {
             )
             .map(Py::into_any);
         }
-        Err(PyTypeError::new_err(
-            "expected Raster, Scalar, or float operand",
-        ))
+        Ok(py.NotImplemented())
     }
 
     fn __radd__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -296,9 +334,7 @@ impl PyScalar {
             )
             .map(Py::into_any);
         }
-        Err(PyTypeError::new_err(
-            "expected Raster, Scalar, or float operand",
-        ))
+        Ok(py.NotImplemented())
     }
 
     fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -329,9 +365,7 @@ impl PyScalar {
             )
             .map(Py::into_any);
         }
-        Err(PyTypeError::new_err(
-            "expected Raster, Scalar, or float operand",
-        ))
+        Ok(py.NotImplemented())
     }
 
     fn __rmul__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -344,9 +378,7 @@ impl PyScalar {
             )
             .map(Py::into_any);
         }
-        Err(PyTypeError::new_err(
-            "expected Raster, Scalar, or float operand",
-        ))
+        Ok(py.NotImplemented())
     }
 }
 
@@ -475,78 +507,118 @@ impl PyRaster {
         Ok(masked.unbind())
     }
 
-    fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const __array_ufunc__: Option<()> = None;
+
+    #[gen_stub(override_return_type(type_repr = "Raster"))]
+    fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
-            return Ok(PyRaster {
-                inner: self.inner.add_with_span(&r.inner, py_caller_span(py)),
-            });
+            return Py::new(
+                py,
+                PyRaster {
+                    inner: self.inner.add_with_span(&r.inner, py_caller_span(py)),
+                },
+            )
+            .map(Py::into_any);
         }
         if let Ok(s) = rhs.extract::<PyRef<'_, PyScalar>>() {
-            return Ok(PyRaster {
-                inner: &self.inner + &s.inner,
-            });
+            return Py::new(
+                py,
+                PyRaster {
+                    inner: &self.inner + &s.inner,
+                },
+            )
+            .map(Py::into_any);
         }
         if let Ok(v) = rhs.extract::<f32>() {
-            return Ok(PyRaster {
-                inner: &self.inner + v,
-            });
+            return Py::new(
+                py,
+                PyRaster {
+                    inner: &self.inner + v,
+                },
+            )
+            .map(Py::into_any);
         }
-        Err(PyTypeError::new_err(
-            "expected Raster, Scalar, or float operand",
-        ))
+        Ok(py.NotImplemented())
     }
 
-    fn __radd__(&self, lhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
+    #[gen_stub(override_return_type(type_repr = "Raster"))]
+    fn __radd__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         if let Ok(s) = lhs.extract::<PyRef<'_, PyScalar>>() {
-            return Ok(PyRaster {
-                inner: &s.inner + &self.inner,
-            });
+            return Py::new(
+                py,
+                PyRaster {
+                    inner: &s.inner + &self.inner,
+                },
+            )
+            .map(Py::into_any);
         }
         if let Ok(v) = lhs.extract::<f32>() {
-            return Ok(PyRaster {
-                inner: v + &self.inner,
-            });
+            return Py::new(
+                py,
+                PyRaster {
+                    inner: v + &self.inner,
+                },
+            )
+            .map(Py::into_any);
         }
-        Err(PyTypeError::new_err(
-            "expected Raster, Scalar, or float operand",
-        ))
+        Ok(py.NotImplemented())
     }
 
-    fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
+    #[gen_stub(override_return_type(type_repr = "Raster"))]
+    fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
-            return Ok(PyRaster {
-                inner: self.inner.mul_with_span(&r.inner, py_caller_span(py)),
-            });
+            return Py::new(
+                py,
+                PyRaster {
+                    inner: self.inner.mul_with_span(&r.inner, py_caller_span(py)),
+                },
+            )
+            .map(Py::into_any);
         }
         if let Ok(s) = rhs.extract::<PyRef<'_, PyScalar>>() {
-            return Ok(PyRaster {
-                inner: &self.inner * &s.inner,
-            });
+            return Py::new(
+                py,
+                PyRaster {
+                    inner: &self.inner * &s.inner,
+                },
+            )
+            .map(Py::into_any);
         }
         if let Ok(v) = rhs.extract::<f32>() {
-            return Ok(PyRaster {
-                inner: &self.inner * v,
-            });
+            return Py::new(
+                py,
+                PyRaster {
+                    inner: &self.inner * v,
+                },
+            )
+            .map(Py::into_any);
         }
-        Err(PyTypeError::new_err(
-            "expected Raster, Scalar, or float operand",
-        ))
+        Ok(py.NotImplemented())
     }
 
-    fn __rmul__(&self, lhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
+    #[gen_stub(override_return_type(type_repr = "Raster"))]
+    fn __rmul__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         if let Ok(s) = lhs.extract::<PyRef<'_, PyScalar>>() {
-            return Ok(PyRaster {
-                inner: &s.inner * &self.inner,
-            });
+            return Py::new(
+                py,
+                PyRaster {
+                    inner: &s.inner * &self.inner,
+                },
+            )
+            .map(Py::into_any);
         }
         if let Ok(v) = lhs.extract::<f32>() {
-            return Ok(PyRaster {
-                inner: v * &self.inner,
-            });
+            return Py::new(
+                py,
+                PyRaster {
+                    inner: v * &self.inner,
+                },
+            )
+            .map(Py::into_any);
         }
-        Err(PyTypeError::new_err(
-            "expected Raster, Scalar, or float operand",
-        ))
+        Ok(py.NotImplemented())
     }
 
     fn __bool__(&self) -> PyResult<bool> {
@@ -559,7 +631,7 @@ impl PyRaster {
     fn __array__(
         &self,
         dtype: Option<&Bound<'_, PyAny>>,
-        copy: Option<bool>,
+        copy: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let _ = (dtype, copy);
         if self.inner.as_view().is_none() {
