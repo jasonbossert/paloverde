@@ -2,6 +2,7 @@
 //! Drives `bind -> optimize -> lower -> compile` in `py::compile`, and borrows NumPy buffers zero-copy in `CompiledPlan::run`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use numpy::{Element, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
 use paloverde::bind::bind;
@@ -16,7 +17,7 @@ use paloverde::ir::semantic::{
 };
 use paloverde::lower::lower;
 use paloverde::optimize::{OptBudget, optimize};
-use paloverde::raster::{RasterBuffer, RasterView, RuntimeValue};
+use paloverde::raster::{RasterBacking, RasterBuffer, RasterView, RuntimeValue};
 use paloverde::{Raster, Scalar};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -641,26 +642,136 @@ pub fn lit(value: f32) -> PyExpr {
     }
 }
 
-fn validate_copy_mode(copy: &Bound<'_, PyAny>) -> PyResult<()> {
-    if let Ok(s) = copy.extract::<String>() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyMode {
+    Auto,
+    Always,
+    Never,
+}
+
+fn parse_copy_mode(copy: Option<&Bound<'_, PyAny>>) -> PyResult<CopyMode> {
+    let Some(copy_obj) = copy else {
+        return Ok(CopyMode::Auto);
+    };
+    if let Ok(s) = copy_obj.extract::<String>() {
         if s == "auto" {
-            return Ok(());
+            return Ok(CopyMode::Auto);
         }
         return Err(PyValueError::new_err(format!(
             "invalid copy mode `{s}`; expected \"auto\", True, or False"
         )));
     }
-    if let Ok(b) = copy.extract::<bool>() {
-        if b {
-            return Ok(());
-        }
-        return Err(PyValueError::new_err(
-            "copy=False is not yet enabled; use copy=\"auto\" or copy=True",
-        ));
+    if let Ok(b) = copy_obj.extract::<bool>() {
+        return Ok(if b { CopyMode::Always } else { CopyMode::Never });
     }
     Err(PyValueError::new_err(
         "invalid copy mode; expected \"auto\", True, or False",
     ))
+}
+
+/// Zero-copy backing for a read-only, C-contiguous, 2D `float32` NumPy array.
+struct NumpyBacking {
+    /// Keeps the underlying NumPy array alive for the lifetime of this backing.
+    _owner: Py<PyAny>,
+    grid: GridSpec,
+    ptr: *const f32,
+    len: usize,
+    valid: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for NumpyBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NumpyBacking")
+            .field("grid", &self.grid)
+            .field("len", &self.len)
+            .field("has_valid", &self.valid.is_some())
+            .finish()
+    }
+}
+
+// SAFETY: `NumpyBacking` is only constructed for read-only (`!flags.writeable`),
+// C-contiguous `float32` NumPy arrays while holding a strong `Py<PyAny>` owner
+// reference. The pointer remains valid and immutable for the entire lifetime of
+// `self`, so sharing immutable references across threads is sound.
+unsafe impl Send for NumpyBacking {}
+// SAFETY: See `Send` impl above.
+unsafe impl Sync for NumpyBacking {}
+
+impl RasterBacking for NumpyBacking {
+    fn grid(&self) -> GridSpec {
+        self.grid
+    }
+
+    fn as_view(&self) -> RasterView<'_> {
+        // SAFETY: `self.ptr` and `self.len` were validated at construction time
+        // against a C-contiguous, read-only `float32` NumPy array kept alive by
+        // `self._owner`.
+        let values = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
+        RasterView {
+            grid: self.grid,
+            values,
+            valid: self.valid.as_deref(),
+        }
+    }
+}
+
+fn try_build_external_backing(
+    arr: &Bound<'_, PyAny>,
+    valid_mask: Option<&Bound<'_, PyAny>>,
+    strict: bool,
+) -> PyResult<Option<Arc<dyn RasterBacking>>> {
+    let readonly: PyReadonlyArray2<'_, f32> = match arr.extract() {
+        Ok(r) => r,
+        Err(_) => {
+            if strict {
+                return Err(PyValueError::new_err(
+                    "copy=False requires a read-only, C-contiguous 2D float32 array; \
+                     use copy=\"auto\" or convert with np.ascontiguousarray(arr, dtype=np.float32)",
+                ));
+            }
+            return Ok(None);
+        }
+    };
+
+    if !readonly.is_c_contiguous() {
+        if strict {
+            return Err(PyValueError::new_err(
+                "copy=False requires a C-contiguous array; \
+                 use copy=\"auto\" or np.ascontiguousarray(arr)",
+            ));
+        }
+        return Ok(None);
+    }
+
+    let writeable: bool = arr.getattr("flags")?.getattr("writeable")?.extract()?;
+    if writeable {
+        if strict {
+            return Err(PyValueError::new_err(
+                "copy=False requires a read-only array; \
+                 call arr.setflags(write=False) or use copy=\"auto\"",
+            ));
+        }
+        return Ok(None);
+    }
+
+    let shape = readonly.shape();
+    let expected_shape = (shape[0], shape[1]);
+    let slice = readonly
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("array must be C-contiguous"))?;
+    let valid = match valid_mask {
+        Some(mask_obj) => Some(extract_valid_mask_vec(mask_obj, expected_shape)?),
+        None => None,
+    };
+
+    let grid = GridSpec::new(Layout::RowMajor, DataType::F32, expected_shape);
+    Ok(Some(Arc::new(NumpyBacking {
+        _owner: arr.clone().unbind(),
+        grid,
+        ptr: slice.as_ptr(),
+        len: slice.len(),
+        valid,
+    })))
 }
 
 fn extract_valid_mask_vec(
@@ -697,9 +808,7 @@ pub fn from_numpy(
     name: Option<String>,
     copy: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyRaster> {
-    if let Some(copy_obj) = copy {
-        validate_copy_mode(copy_obj)?;
-    }
+    let copy_mode = parse_copy_mode(copy)?;
 
     let np = py.import("numpy")?;
     let ma = np.getattr("ma")?;
@@ -709,6 +818,24 @@ pub fn from_numpy(
         return Err(PyValueError::new_err(
             "cannot pass both a MaskedArray and an explicit valid_mask",
         ));
+    }
+
+    if is_masked && copy_mode == CopyMode::Never {
+        return Err(PyValueError::new_err(
+            "copy=False is not supported for MaskedArray; use copy=\"auto\" or copy=True",
+        ));
+    }
+
+    if !is_masked
+        && copy_mode != CopyMode::Always
+        && let Some(backing) =
+            try_build_external_backing(arr, valid_mask, copy_mode == CopyMode::Never)?
+    {
+        let mut raster = Raster::from_backing(backing);
+        if let Some(label) = name {
+            raster = raster.with_name(label);
+        }
+        return Ok(PyRaster { inner: raster });
     }
 
     let data_obj = if is_masked {

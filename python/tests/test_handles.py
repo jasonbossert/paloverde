@@ -102,5 +102,47 @@ def test_from_numpy_validation_and_mismatch() -> None:
             valid_mask=np.ones((2, 2), dtype=bool),
         )
 
-    with pytest.raises(ValueError, match="copy=False"):
+    with pytest.raises(ValueError, match="read-only"):
         from_numpy(np.ones((2, 2), dtype=np.float32), copy=False)
+
+
+def test_from_numpy_zero_copy_modes() -> None:
+    # Read-only C-contiguous float32 array is zero-copied under copy="auto" and copy=False.
+    ro = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    ro.setflags(write=False)
+
+    r_auto = from_numpy(ro, copy="auto", name="ro_auto")
+    assert not r_auto.is_materialized
+    assert r_auto.shape == (2, 2)
+    assert r_auto.label() == "ro_auto"
+    np.testing.assert_array_equal((r_auto * 2.0).to_numpy(), ro * 2.0)
+
+    r_nocopy = from_numpy(
+        ro,
+        valid_mask=np.array([[True, False], [True, True]], dtype=bool),
+        copy=False,
+    )
+    assert not r_nocopy.is_materialized
+    vals, valid = r_nocopy.to_numpy_parts()
+    assert valid is not None
+    np.testing.assert_array_equal(
+        vals, np.array([[1.0, 0.0], [3.0, 4.0]], dtype=np.float32)
+    )
+    np.testing.assert_array_equal(valid, [[True, False], [True, True]])
+
+    # copy=True forces an owned materialized copy even for read-only C-contiguous inputs.
+    r_copy = from_numpy(ro, copy=True)
+    assert r_copy.is_materialized
+
+    # Writable or Fortran-order arrays fall back to copying under copy="auto",
+    # and fail loudly under copy=False.
+    rw = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    assert from_numpy(rw, copy="auto").is_materialized
+    with pytest.raises(ValueError, match="setflags"):
+        from_numpy(rw, copy=False)
+
+    f_ro = np.asfortranarray(ro)
+    f_ro.setflags(write=False)
+    assert from_numpy(f_ro, copy="auto").is_materialized
+    with pytest.raises(ValueError, match="C-contiguous"):
+        from_numpy(f_ro, copy=False)
