@@ -12,9 +12,6 @@ __all__ = [
 
 @typing.final
 class Expr:
-    r"""
-    Lazy expression DAG handle (`Send + Sync` because `Expr` wraps `Arc`).
-    """
     def __add__(self, rhs: typing.Any) -> Expr: ...
     def __radd__(self, lhs: typing.Any) -> Expr: ...
     def __mul__(self, rhs: typing.Any) -> Expr: ...

@@ -10,6 +10,8 @@ from . import ir
 __all__ = [
     "CompiledPlan",
     "MathMode",
+    "Raster",
+    "Scalar",
     "compile",
     "ir",
 ]
@@ -24,6 +26,55 @@ class CompiledPlan:
         Executes the compiled plan against C-contiguous float32 NumPy arrays
         (zero-copy borrowed inside `py.detach`) and optional boolean validity masks.
         """
+
+@typing.final
+class Raster:
+    r"""
+    Lazy, immutable, `Arc`-backed 2D raster handle.
+    """
+    @property
+    def shape(self) -> typing.Optional[tuple[builtins.int, builtins.int]]: ...
+    @property
+    def dtype(self) -> builtins.str: ...
+    @property
+    def is_materialized(self) -> builtins.bool: ...
+    def label(self) -> typing.Optional[builtins.str]: ...
+    def validate(self) -> None:
+        r"""
+        Validate metadata compatibility across all reachable nodes in the DAG.
+        """
+    def compute(self) -> Raster:
+        r"""
+        Compile and execute this lazy raster using the active `config` / `exec_config`,
+        releasing the GIL during computation.
+        """
+    def __add__(self, rhs: typing.Any) -> Raster: ...
+    def __radd__(self, lhs: typing.Any) -> Raster: ...
+    def __mul__(self, rhs: typing.Any) -> Raster: ...
+    def __rmul__(self, lhs: typing.Any) -> Raster: ...
+    def __bool__(self) -> builtins.bool: ...
+    def __array__(self, dtype: typing.Optional[typing.Any] = None, copy: typing.Optional[builtins.bool] = None) -> typing.Any: ...
+
+@typing.final
+class Scalar:
+    r"""
+    Lazy typed handle to a scalar value, parameter, or reduction result.
+    """
+    @property
+    def dtype(self) -> builtins.str: ...
+    @staticmethod
+    def constant(value: builtins.float) -> Scalar:
+        r"""
+        Construct a constant `float32` scalar handle.
+        """
+    def item(self) -> typing.Optional[builtins.float]:
+        r"""
+        Evaluate and return the scalar value, or `None` if all inputs are `NoData`.
+        """
+    def __add__(self, rhs: typing.Any) -> typing.Any: ...
+    def __radd__(self, lhs: typing.Any) -> typing.Any: ...
+    def __mul__(self, rhs: typing.Any) -> typing.Any: ...
+    def __rmul__(self, lhs: typing.Any) -> typing.Any: ...
 
 @typing.final
 class MathMode(enum.Enum):

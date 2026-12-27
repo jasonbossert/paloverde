@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use numpy::{Element, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
 use paloverde::bind::bind;
 use paloverde::compile::{CompiledPlan, compile_plan};
+use paloverde::config::{BuildConfig, ExecConfig};
 use paloverde::error::PaloverdeError;
 use paloverde::execute::execute_compiled;
 use paloverde::ir::ast::{Expr, lit as rs_lit, raster as rs_raster, var as rs_var};
@@ -16,7 +17,8 @@ use paloverde::ir::semantic::{
 use paloverde::lower::lower;
 use paloverde::optimize::{OptBudget, optimize};
 use paloverde::raster::{RasterBuffer, RasterView, RuntimeValue};
-use pyo3::exceptions::PyValueError;
+use paloverde::{Raster, Scalar};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3_stub_gen::define_stub_info_gatherer;
 use pyo3_stub_gen::derive::{
@@ -25,6 +27,34 @@ use pyo3_stub_gen::derive::{
 
 fn to_py_err(err: PaloverdeError) -> PyErr {
     PyValueError::new_err(err.to_string())
+}
+
+fn dtype_name(dtype: DataType) -> &'static str {
+    match dtype {
+        DataType::F32 => "float32",
+    }
+}
+
+fn active_build_config(py: Python<'_>) -> PyResult<BuildConfig> {
+    let cfg_mod = py.import("paloverde.config")?;
+    let cfg = cfg_mod.call_method0("current_build_config")?;
+    let math_mode: PyMathMode = cfg.getattr("math_mode")?.extract()?;
+    Ok(BuildConfig {
+        math_mode: math_mode.into(),
+    })
+}
+
+fn active_exec_config(py: Python<'_>) -> PyResult<ExecConfig> {
+    let cfg_mod = py.import("paloverde.config")?;
+    let cfg = cfg_mod.call_method0("current_exec_config")?;
+    let tile_size: (usize, usize) = cfg.getattr("tile_size")?.extract()?;
+    let threads: Option<usize> = cfg.getattr("threads")?.extract()?;
+    let memory_limit: Option<usize> = cfg.getattr("memory_limit")?.extract()?;
+    Ok(ExecConfig {
+        tile_size,
+        threads,
+        memory_limit,
+    })
 }
 
 fn extract_expr_or_lit(obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
@@ -165,9 +195,11 @@ impl PyExpr {
     module = "paloverde._paloverde",
     eq,
     eq_int,
+    frozen,
+    hash,
     from_py_object
 )]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PyMathMode {
     Strict,
     Fast,
@@ -179,6 +211,278 @@ impl From<PyMathMode> for MathMode {
             PyMathMode::Strict => MathMode::Strict,
             PyMathMode::Fast => MathMode::Fast,
         }
+    }
+}
+
+/// Lazy typed handle to a scalar value, parameter, or reduction result.
+#[gen_stub_pyclass]
+#[pyclass(name = "Scalar", module = "paloverde._paloverde", from_py_object)]
+#[derive(Clone)]
+pub struct PyScalar {
+    inner: Scalar,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl PyScalar {
+    /// Construct a constant `float32` scalar handle.
+    #[staticmethod]
+    fn constant(value: f32) -> PyScalar {
+        PyScalar {
+            inner: Scalar::constant(value),
+        }
+    }
+
+    #[getter]
+    fn dtype(&self) -> &'static str {
+        dtype_name(self.inner.dtype())
+    }
+
+    /// Evaluate and return the scalar value, or `None` if all inputs are `NoData`.
+    fn item(&self, py: Python<'_>) -> PyResult<Option<f32>> {
+        py.detach(|| self.inner.item()).map_err(to_py_err)
+    }
+
+    fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
+            return Py::new(
+                py,
+                PyRaster {
+                    inner: &self.inner + &r.inner,
+                },
+            )
+            .map(Py::into_any);
+        }
+        if let Ok(s) = rhs.extract::<PyRef<'_, PyScalar>>() {
+            return Py::new(
+                py,
+                PyScalar {
+                    inner: &self.inner + &s.inner,
+                },
+            )
+            .map(Py::into_any);
+        }
+        if let Ok(v) = rhs.extract::<f32>() {
+            return Py::new(
+                py,
+                PyScalar {
+                    inner: &self.inner + v,
+                },
+            )
+            .map(Py::into_any);
+        }
+        Err(PyTypeError::new_err(
+            "expected Raster, Scalar, or float operand",
+        ))
+    }
+
+    fn __radd__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(v) = lhs.extract::<f32>() {
+            return Py::new(
+                py,
+                PyScalar {
+                    inner: v + &self.inner,
+                },
+            )
+            .map(Py::into_any);
+        }
+        Err(PyTypeError::new_err(
+            "expected Raster, Scalar, or float operand",
+        ))
+    }
+
+    fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
+            return Py::new(
+                py,
+                PyRaster {
+                    inner: &self.inner * &r.inner,
+                },
+            )
+            .map(Py::into_any);
+        }
+        if let Ok(s) = rhs.extract::<PyRef<'_, PyScalar>>() {
+            return Py::new(
+                py,
+                PyScalar {
+                    inner: &self.inner * &s.inner,
+                },
+            )
+            .map(Py::into_any);
+        }
+        if let Ok(v) = rhs.extract::<f32>() {
+            return Py::new(
+                py,
+                PyScalar {
+                    inner: &self.inner * v,
+                },
+            )
+            .map(Py::into_any);
+        }
+        Err(PyTypeError::new_err(
+            "expected Raster, Scalar, or float operand",
+        ))
+    }
+
+    fn __rmul__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(v) = lhs.extract::<f32>() {
+            return Py::new(
+                py,
+                PyScalar {
+                    inner: v * &self.inner,
+                },
+            )
+            .map(Py::into_any);
+        }
+        Err(PyTypeError::new_err(
+            "expected Raster, Scalar, or float operand",
+        ))
+    }
+}
+
+/// Lazy, immutable, `Arc`-backed 2D raster handle.
+#[gen_stub_pyclass]
+#[pyclass(name = "Raster", module = "paloverde._paloverde", from_py_object)]
+#[derive(Clone)]
+pub struct PyRaster {
+    inner: Raster,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl PyRaster {
+    #[getter]
+    fn shape(&self) -> Option<(usize, usize)> {
+        self.inner.shape()
+    }
+
+    #[getter]
+    fn dtype(&self) -> &'static str {
+        dtype_name(self.inner.dtype())
+    }
+
+    #[getter]
+    fn is_materialized(&self) -> bool {
+        self.inner.is_materialized()
+    }
+
+    fn label(&self) -> Option<String> {
+        self.inner.label().map(str::to_owned)
+    }
+
+    /// Validate metadata compatibility across all reachable nodes in the DAG.
+    fn validate(&self) -> PyResult<()> {
+        self.inner
+            .validate()
+            .map_err(|report| PyValueError::new_err(report.to_string()))
+    }
+
+    /// Compile and execute this lazy raster using the active `config` / `exec_config`,
+    /// releasing the GIL during computation.
+    fn compute(&self, py: Python<'_>) -> PyResult<PyRaster> {
+        let build_cfg = active_build_config(py)?;
+        let exec_cfg = active_exec_config(py)?;
+        let inner = py
+            .detach(|| self.inner.compute_with_config(&build_cfg, &exec_cfg))
+            .map_err(to_py_err)?;
+        Ok(PyRaster { inner })
+    }
+
+    fn __add__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
+        if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
+            return Ok(PyRaster {
+                inner: &self.inner + &r.inner,
+            });
+        }
+        if let Ok(s) = rhs.extract::<PyRef<'_, PyScalar>>() {
+            return Ok(PyRaster {
+                inner: &self.inner + &s.inner,
+            });
+        }
+        if let Ok(v) = rhs.extract::<f32>() {
+            return Ok(PyRaster {
+                inner: &self.inner + v,
+            });
+        }
+        Err(PyTypeError::new_err(
+            "expected Raster, Scalar, or float operand",
+        ))
+    }
+
+    fn __radd__(&self, lhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
+        if let Ok(s) = lhs.extract::<PyRef<'_, PyScalar>>() {
+            return Ok(PyRaster {
+                inner: &s.inner + &self.inner,
+            });
+        }
+        if let Ok(v) = lhs.extract::<f32>() {
+            return Ok(PyRaster {
+                inner: v + &self.inner,
+            });
+        }
+        Err(PyTypeError::new_err(
+            "expected Raster, Scalar, or float operand",
+        ))
+    }
+
+    fn __mul__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
+        if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
+            return Ok(PyRaster {
+                inner: &self.inner * &r.inner,
+            });
+        }
+        if let Ok(s) = rhs.extract::<PyRef<'_, PyScalar>>() {
+            return Ok(PyRaster {
+                inner: &self.inner * &s.inner,
+            });
+        }
+        if let Ok(v) = rhs.extract::<f32>() {
+            return Ok(PyRaster {
+                inner: &self.inner * v,
+            });
+        }
+        Err(PyTypeError::new_err(
+            "expected Raster, Scalar, or float operand",
+        ))
+    }
+
+    fn __rmul__(&self, lhs: &Bound<'_, PyAny>) -> PyResult<PyRaster> {
+        if let Ok(s) = lhs.extract::<PyRef<'_, PyScalar>>() {
+            return Ok(PyRaster {
+                inner: &s.inner * &self.inner,
+            });
+        }
+        if let Ok(v) = lhs.extract::<f32>() {
+            return Ok(PyRaster {
+                inner: v * &self.inner,
+            });
+        }
+        Err(PyTypeError::new_err(
+            "expected Raster, Scalar, or float operand",
+        ))
+    }
+
+    fn __bool__(&self) -> PyResult<bool> {
+        Err(PyTypeError::new_err(
+            "The truth value of a Raster is ambiguous; use .any()/.all() or pv.select(...)",
+        ))
+    }
+
+    #[pyo3(signature = (dtype=None, copy=None))]
+    fn __array__(
+        &self,
+        dtype: Option<&Bound<'_, PyAny>>,
+        copy: Option<bool>,
+    ) -> PyResult<Py<PyAny>> {
+        let _ = (dtype, copy);
+        if !self.inner.is_materialized() {
+            return Err(PyTypeError::new_err(
+                "Cannot implicitly convert lazy Raster to NumPy; call .compute() or .to_numpy()",
+            ));
+        }
+        Err(PyTypeError::new_err(
+            "Use .to_numpy() or .to_numpy_parts() to convert a Raster to NumPy",
+        ))
     }
 }
 
@@ -311,6 +615,8 @@ fn register_ir_submodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
 fn _paloverde(m: &Bound<'_, PyModule>) -> PyResult<()> {
     register_ir_submodule(m)?;
     m.add_class::<PyMathMode>()?;
+    m.add_class::<PyRaster>()?;
+    m.add_class::<PyScalar>()?;
     m.add_class::<PyCompiledPlan>()?;
     m.add_function(wrap_pyfunction!(compile, m)?)?;
 
