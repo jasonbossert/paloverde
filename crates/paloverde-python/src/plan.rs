@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 
 use numpy::{Element, PyReadonlyArray2, PyUntypedArrayMethods};
-use paloverde::Raster;
-use paloverde::bind::bind;
+use paloverde::bind::bind_with_sources;
 use paloverde::compile::{CompiledPlan, compile_plan};
 use paloverde::config::{BuildConfig, ExecConfig};
 use paloverde::error::PaloverdeError;
 use paloverde::execute::execute_compiled;
+use paloverde::ir::ast::Expr;
 use paloverde::ir::physical::{BufferRole, OutputTarget};
 use paloverde::ir::semantic::{
     DataType, GridSpec, Layout, MathMode, MetadataBinding, ScalarMetadata,
@@ -16,15 +16,44 @@ use paloverde::ir::semantic::{
 use paloverde::lower::lower;
 use paloverde::optimize::{OptBudget, optimize};
 use paloverde::raster::{RasterView, RuntimeValue};
+use paloverde::{Raster, Scalar};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 
 use crate::config::{PyMathMode, active_configs};
-use crate::handles::PyRaster;
+use crate::handles::{PyRaster, PyScalar};
 use crate::ir::PyExpr;
 use crate::numpy_io::{PyRasterOutput, view_to_numpy_parts};
 use crate::to_py_err;
+
+const TRACE_SENTINEL_SHAPE: (usize, usize) = (1, 1);
+
+fn compile_expr_to_plan(
+    expr: &Expr,
+    bindings: &HashMap<String, MetadataBinding>,
+    mode: MathMode,
+    reject_bound_rasters: bool,
+) -> paloverde::error::Result<CompiledPlan> {
+    let (graph, bound_sources) = bind_with_sources(expr, bindings);
+    if reject_bound_rasters && !bound_sources.is_empty() {
+        return Err(PaloverdeError::Execution(
+            "cannot capture concrete Raster handles inside @pv.compile; \
+             pass them as function arguments instead"
+                .to_string(),
+        ));
+    }
+    let opt = optimize(&graph, mode, OptBudget::default())?;
+    let plan = lower(&opt.graph, mode)?;
+    if matches!(plan.output, OutputTarget::Scalar { .. }) {
+        return Err(PaloverdeError::Execution(
+            "scalar-only expressions are not supported by Python compile(); \
+             expression must produce a raster"
+                .to_string(),
+        ));
+    }
+    compile_plan(&plan)
+}
 
 fn require_c_contiguous<'py, T: Element>(
     arr: &'py PyReadonlyArray2<'py, T>,
@@ -127,11 +156,10 @@ impl PyCompiledPlan {
         view_to_numpy_parts(py, out_buf.as_view())
     }
 
-    /// Executes the compiled plan against `Raster` handles and float scalars,
+    /// Internal: executes the compiled plan against `Raster` handles and float scalars,
     /// materializing any lazy input rasters first using the active config.
-    /// Returns a materialized `Raster` directly without a NumPy round-trip.
     #[pyo3(signature = (rasters, scalars=None))]
-    fn run_handles(
+    fn _run_handles(
         &self,
         py: Python<'_>,
         rasters: HashMap<String, PyRef<'_, PyRaster>>,
@@ -197,6 +225,7 @@ impl PyCompiledPlan {
 #[pyfunction]
 #[pyo3(signature = (expr, rasters, scalars=None, math_mode=PyMathMode::Strict))]
 pub fn compile(
+    py: Python<'_>,
     expr: &PyExpr,
     rasters: HashMap<String, (usize, usize)>,
     scalars: Option<Vec<String>>,
@@ -216,16 +245,63 @@ pub fn compile(
         );
     }
 
+    let expr = expr.inner.clone();
     let mode: MathMode = math_mode.into();
-    let graph = bind(&expr.inner, &bindings);
-    let opt = optimize(&graph, mode, OptBudget::default()).map_err(to_py_err)?;
-    let plan = lower(&opt.graph, mode).map_err(to_py_err)?;
-    if matches!(plan.output, OutputTarget::Scalar { .. }) {
-        return Err(PyValueError::new_err(
-            "scalar-only expressions are not supported by Python compile(); expression must produce a raster",
-        ));
+    let compiled = py
+        .detach(|| compile_expr_to_plan(&expr, &bindings, mode, false))
+        .map_err(to_py_err)?;
+
+    Ok(PyCompiledPlan { inner: compiled })
+}
+
+/// Internal: construct a symbolic `Raster` matching `template`'s dtype and layout.
+#[gen_stub_pyfunction]
+#[pyfunction]
+pub fn _symbolic_raster_like(template: &PyRaster, name: String) -> PyRaster {
+    PyRaster {
+        inner: Raster::symbolic(name, template.inner.dtype(), template.inner.layout()),
     }
-    let compiled = compile_plan(&plan).map_err(to_py_err)?;
+}
+
+/// Internal: construct a symbolic `Scalar` matching `template`'s dtype (or `float32`).
+#[gen_stub_pyfunction]
+#[pyfunction]
+#[pyo3(signature = (name, template=None))]
+pub fn _symbolic_scalar_like(name: String, template: Option<&PyScalar>) -> PyScalar {
+    let dtype = template.map_or(DataType::F32, |s| s.inner.dtype());
+    PyScalar {
+        inner: Scalar::symbolic(name, dtype),
+    }
+}
+
+/// Internal: compile a traced `Raster` handle using the dtype/layout of its raster inputs.
+#[gen_stub_pyfunction]
+#[pyfunction]
+#[pyo3(signature = (traced, rasters, scalars=None, math_mode=PyMathMode::Strict))]
+pub fn _compile_traced(
+    py: Python<'_>,
+    traced: &PyRaster,
+    rasters: HashMap<String, PyRef<'_, PyRaster>>,
+    scalars: Option<Vec<String>>,
+    math_mode: PyMathMode,
+) -> PyResult<PyCompiledPlan> {
+    let mut bindings = HashMap::with_capacity(rasters.len() + scalars.as_ref().map_or(0, Vec::len));
+    for (name, r) in rasters {
+        let grid = GridSpec::new(r.inner.layout(), r.inner.dtype(), TRACE_SENTINEL_SHAPE);
+        bindings.insert(name, MetadataBinding::Grid(grid));
+    }
+    for name in scalars.unwrap_or_default() {
+        bindings.insert(
+            name,
+            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
+        );
+    }
+
+    let expr = traced.inner.expr().clone();
+    let mode: MathMode = math_mode.into();
+    let compiled = py
+        .detach(|| compile_expr_to_plan(&expr, &bindings, mode, true))
+        .map_err(to_py_err)?;
 
     Ok(PyCompiledPlan { inner: compiled })
 }

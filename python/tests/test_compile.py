@@ -129,16 +129,9 @@ def test_compile_cache_disabled_and_invalid_return() -> None:
         _ = bad_return(x)
 
 
-def test_symbolic_handles_under_ir() -> None:
-    r = pv.ir.symbolic_raster("dem", dtype="float32", layout="row_major")
-    s = pv.ir.symbolic_scalar("scale", dtype="float32")
-    assert r.shape is None
-    assert r.dtype == "float32"
+def test_ir_public_surface_and_raster_layout() -> None:
+    r = pv.from_numpy(np.ones((2, 2), dtype=np.float32))
     assert r.layout == "row_major"
-    assert s.dtype == "float32"
-
-    expr = pv.ir.to_expr(r * s)
-    assert isinstance(expr, pv.ir.Expr)
-
-    with pytest.raises(TypeError, match="expected a Raster or Scalar"):
-        _ = pv.ir.to_expr(1.0)  # ty: ignore[invalid-argument-type]
+    assert not hasattr(pv.ir, "symbolic_raster")
+    assert not hasattr(pv.ir, "symbolic_scalar")
+    assert not hasattr(pv.ir, "to_expr")

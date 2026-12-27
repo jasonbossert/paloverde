@@ -6,12 +6,18 @@ import functools
 from collections.abc import Callable
 from typing import Any, Protocol, TypeVar, overload
 
-from ._paloverde import MathMode, Raster, Scalar, ir
+from ._paloverde import (
+    MathMode,
+    Raster,
+    Scalar,
+    _compile_traced,
+    _symbolic_raster_like,
+    _symbolic_scalar_like,
+    ir,
+)
 from .config import current_build_config
 
 __all__ = ["compile"]
-
-_SENTINEL_SHAPE: tuple[int, int] = (1, 1)
 
 F = TypeVar("F", bound=Callable[..., Raster])
 
@@ -42,14 +48,14 @@ def _classify_arg(
 ) -> tuple[tuple[Any, ...], Any]:
     if isinstance(value, Raster):
         key = ("raster", value.dtype, value.layout)
-        trace_val = ir.symbolic_raster(sym_name, dtype=value.dtype, layout=value.layout)
+        trace_val = _symbolic_raster_like(value, sym_name)
         rasters[sym_name] = value
         raster_names.append(sym_name)
         return key, trace_val
 
     if isinstance(value, Scalar):
         key = ("scalar", value.dtype)
-        trace_val = ir.symbolic_scalar(sym_name, dtype=value.dtype)
+        trace_val = _symbolic_scalar_like(sym_name, value)
         evaluated = value.item()
         if evaluated is None:
             raise ValueError(
@@ -61,7 +67,7 @@ def _classify_arg(
 
     if _is_numeric_scalar(value):
         key = ("scalar", "float32")
-        trace_val = ir.symbolic_scalar(sym_name, dtype="float32")
+        trace_val = _symbolic_scalar_like(sym_name)
         scalars[sym_name] = float(value)
         scalar_names.append(sym_name)
         return key, trace_val
@@ -138,16 +144,16 @@ def _build_wrapper(
                 raise TypeError(
                     f"@pv.compile function must return a Raster, got {type(traced).__name__}"
                 )
-            plan = ir.compile(
-                ir.to_expr(traced),
-                rasters={name: _SENTINEL_SHAPE for name in raster_names},
+            plan = _compile_traced(
+                traced,
+                rasters=rasters,
                 scalars=scalar_names or None,
                 math_mode=active_mode,
             )
             if cache:
                 plan_cache[cache_key] = plan
 
-        return plan.run_handles(rasters, scalars or None)
+        return plan._run_handles(rasters, scalars or None)
 
     return _CompiledWrapper(wrapper, plan_cache)
 

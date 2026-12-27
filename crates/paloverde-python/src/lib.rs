@@ -19,6 +19,7 @@ use pyo3_stub_gen::define_stub_info_gatherer;
 use config::PyMathMode;
 use handles::{PyRaster, PyScalar};
 use numpy_io::from_numpy;
+use plan::{_compile_traced, _symbolic_raster_like, _symbolic_scalar_like};
 
 pub(crate) fn to_py_err(err: PaloverdeError) -> PyErr {
     PyValueError::new_err(err.to_string())
@@ -27,15 +28,6 @@ pub(crate) fn to_py_err(err: PaloverdeError) -> PyErr {
 pub(crate) fn dtype_name(dtype: DataType) -> &'static str {
     match dtype {
         DataType::F32 => "float32",
-    }
-}
-
-pub(crate) fn parse_dtype(dtype: &str) -> PyResult<DataType> {
-    match dtype {
-        "float32" => Ok(DataType::F32),
-        other => Err(PyValueError::new_err(format!(
-            "unsupported dtype {other:?}; expected 'float32'"
-        ))),
     }
 }
 
@@ -48,23 +40,6 @@ pub(crate) fn layout_name(layout: Layout) -> String {
     }
 }
 
-pub(crate) fn parse_layout(layout: &str) -> PyResult<Layout> {
-    if layout == "row_major" {
-        return Ok(Layout::RowMajor);
-    }
-    if let Some(rest) = layout.strip_prefix("tiled:")
-        && let Some((r, c)) = rest.split_once('x')
-        && let (Ok(rows), Ok(cols)) = (r.parse::<usize>(), c.parse::<usize>())
-    {
-        return Ok(Layout::Tiled {
-            shape: (rows, cols),
-        });
-    }
-    Err(PyValueError::new_err(format!(
-        "unsupported layout {layout:?}; expected 'row_major' or 'tiled:<rows>x<cols>'"
-    )))
-}
-
 #[pymodule]
 fn _paloverde(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ir::register_ir_submodule(m)?;
@@ -72,6 +47,9 @@ fn _paloverde(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRaster>()?;
     m.add_class::<PyScalar>()?;
     m.add_function(wrap_pyfunction!(from_numpy, m)?)?;
+    m.add_function(wrap_pyfunction!(_symbolic_raster_like, m)?)?;
+    m.add_function(wrap_pyfunction!(_symbolic_scalar_like, m)?)?;
+    m.add_function(wrap_pyfunction!(_compile_traced, m)?)?;
 
     Ok(())
 }

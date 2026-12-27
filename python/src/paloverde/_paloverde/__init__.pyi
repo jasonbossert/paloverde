@@ -93,6 +93,21 @@ class MathMode(enum.Enum):
     Strict = ...
     Fast = ...
 
+def _compile_traced(traced: Raster, rasters: typing.Mapping[builtins.str, Raster], scalars: typing.Optional[typing.Sequence[builtins.str]] = None, math_mode: MathMode = MathMode.Strict) -> ir.CompiledPlan:
+    r"""
+    Internal: compile a traced `Raster` handle using the dtype/layout of its raster inputs.
+    """
+
+def _symbolic_raster_like(template: Raster, name: builtins.str) -> Raster:
+    r"""
+    Internal: construct a symbolic `Raster` matching `template`'s dtype and layout.
+    """
+
+def _symbolic_scalar_like(name: builtins.str, template: typing.Optional[Scalar] = None) -> Scalar:
+    r"""
+    Internal: construct a symbolic `Scalar` matching `template`'s dtype (or `float32`).
+    """
+
 def from_numpy(arr: typing.Any, valid_mask: typing.Optional[typing.Any] = None, name: typing.Optional[builtins.str] = None, copy: typing.Literal['auto'] | builtins.bool | None = None) -> Raster:
     r"""
     Construct a data-bound `Raster` from a 2D NumPy array or `MaskedArray`.
