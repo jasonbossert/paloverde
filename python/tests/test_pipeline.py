@@ -48,7 +48,6 @@ def test_data_bound_compute_respects_config_math_mode_and_public_surface() -> No
         "MathMode",
         "Raster",
         "Scalar",
-        "compile",
         "config",
         "exec_config",
         "from_numpy",
@@ -75,7 +74,7 @@ def test_e2e_raster_pipeline_with_masks_and_polymorphic_shapes() -> None:
     shared = pv.ir.raster("dem") * pv.ir.var("scale") + pv.ir.raster("bias")
     expr = shared * shared
 
-    plan = pv.compile(
+    plan = pv.ir.compile(
         expr,
         rasters={"dem": (2, 2), "bias": (2, 2)},
         scalars=["scale"],
@@ -112,7 +111,7 @@ def test_e2e_raster_pipeline_with_masks_and_polymorphic_shapes() -> None:
 
 def test_fast_mode_and_error_handling() -> None:
     expr = (pv.ir.raster("a") * 1.0 + 0.0) + pv.ir.lit(2.0)
-    plan = pv.compile(expr, rasters={"a": (2, 3)}, math_mode=pv.MathMode.Fast)
+    plan = pv.ir.compile(expr, rasters={"a": (2, 3)}, math_mode=pv.MathMode.Fast)
 
     a = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
     out, _ = plan.run(rasters={"a": a})
@@ -125,8 +124,8 @@ def test_fast_mode_and_error_handling() -> None:
 
     # Deferred validation catches unbound symbols.
     with pytest.raises(ValueError, match="unbound symbol"):
-        _ = pv.compile(pv.ir.raster("missing"), rasters={})
+        _ = pv.ir.compile(pv.ir.raster("missing"), rasters={})
 
     # Scalar-only expressions are rejected at compile time.
     with pytest.raises(ValueError, match="scalar-only"):
-        _ = pv.compile(pv.ir.var("x") + 1.0, rasters={}, scalars=["x"])
+        _ = pv.ir.compile(pv.ir.var("x") + 1.0, rasters={}, scalars=["x"])

@@ -2,14 +2,31 @@
 
 use numpy::PyArray2;
 use paloverde::error::SourceSpan;
+use paloverde::ir::ast::Expr;
+use paloverde::raster::RasterView;
 use paloverde::{Raster, Scalar};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
-use crate::config::{active_build_config, active_exec_config};
+use crate::config::active_configs;
 use crate::numpy_io::{PyRasterOutput, view_to_numpy_filled, view_to_numpy_parts};
 use crate::{dtype_name, to_py_err};
+
+#[derive(Clone, Copy)]
+enum BinaryOp {
+    Add,
+    Mul,
+}
+
+impl BinaryOp {
+    fn expr_fn(self) -> fn(Expr, Expr) -> Expr {
+        match self {
+            BinaryOp::Add => |a, b| a + b,
+            BinaryOp::Mul => |a, b| a * b,
+        }
+    }
+}
 
 fn py_caller_span(py: Python<'_>) -> Option<SourceSpan> {
     let sys = py.import("sys").ok()?;
@@ -28,6 +45,35 @@ pub struct PyScalar {
     pub(crate) inner: Scalar,
 }
 
+impl PyScalar {
+    fn binary_op(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: BinaryOp,
+        reversed: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let inner = if let Ok(s) = other.extract::<PyRef<'_, PyScalar>>() {
+            match (op, reversed) {
+                (BinaryOp::Add, false) => &self.inner + &s.inner,
+                (BinaryOp::Add, true) => &s.inner + &self.inner,
+                (BinaryOp::Mul, false) => &self.inner * &s.inner,
+                (BinaryOp::Mul, true) => &s.inner * &self.inner,
+            }
+        } else if let Ok(v) = other.extract::<f32>() {
+            match (op, reversed) {
+                (BinaryOp::Add, false) => &self.inner + v,
+                (BinaryOp::Add, true) => v + &self.inner,
+                (BinaryOp::Mul, false) => &self.inner * v,
+                (BinaryOp::Mul, true) => v * &self.inner,
+            }
+        } else {
+            return Ok(py.NotImplemented());
+        };
+        Py::new(py, PyScalar { inner }).map(Py::into_any)
+    }
+}
+
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyScalar {
@@ -44,101 +90,52 @@ impl PyScalar {
         dtype_name(self.inner.dtype())
     }
 
-    /// Evaluate and return the scalar value, or `None` if all inputs are `NoData`.
+    /// Evaluate and return the scalar value using the active `config` / `exec_config`,
+    /// or `None` if all inputs are `NoData`.
     fn item(&self, py: Python<'_>) -> PyResult<Option<f32>> {
-        py.detach(|| self.inner.item()).map_err(to_py_err)
+        let (build_cfg, exec_cfg) = active_configs(py)?;
+        py.detach(|| self.inner.item_with_config(&build_cfg, &exec_cfg))
+            .map_err(to_py_err)
     }
 
     #[classattr]
     #[allow(non_upper_case_globals)]
     const __array_ufunc__: Option<()> = None;
 
-    fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
-            return Py::new(
-                py,
-                PyRaster {
-                    inner: &self.inner + &r.inner,
-                },
-            )
-            .map(Py::into_any);
-        }
-        if let Ok(s) = rhs.extract::<PyRef<'_, PyScalar>>() {
-            return Py::new(
-                py,
-                PyScalar {
-                    inner: &self.inner + &s.inner,
-                },
-            )
-            .map(Py::into_any);
-        }
-        if let Ok(v) = rhs.extract::<f32>() {
-            return Py::new(
-                py,
-                PyScalar {
-                    inner: &self.inner + v,
-                },
-            )
-            .map(Py::into_any);
-        }
-        Ok(py.NotImplemented())
+    #[gen_stub(override_return_type(type_repr = "Scalar"))]
+    fn __add__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "Scalar | builtins.float | numpy.number[typing.Any]",
+            imports = ("builtins", "numpy", "typing")
+        ))]
+        rhs: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        self.binary_op(py, rhs, BinaryOp::Add, false)
     }
 
+    #[gen_stub(override_return_type(type_repr = "Scalar"))]
     fn __radd__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        if let Ok(v) = lhs.extract::<f32>() {
-            return Py::new(
-                py,
-                PyScalar {
-                    inner: v + &self.inner,
-                },
-            )
-            .map(Py::into_any);
-        }
-        Ok(py.NotImplemented())
+        self.binary_op(py, lhs, BinaryOp::Add, true)
     }
 
-    fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
-            return Py::new(
-                py,
-                PyRaster {
-                    inner: &self.inner * &r.inner,
-                },
-            )
-            .map(Py::into_any);
-        }
-        if let Ok(s) = rhs.extract::<PyRef<'_, PyScalar>>() {
-            return Py::new(
-                py,
-                PyScalar {
-                    inner: &self.inner * &s.inner,
-                },
-            )
-            .map(Py::into_any);
-        }
-        if let Ok(v) = rhs.extract::<f32>() {
-            return Py::new(
-                py,
-                PyScalar {
-                    inner: &self.inner * v,
-                },
-            )
-            .map(Py::into_any);
-        }
-        Ok(py.NotImplemented())
+    #[gen_stub(override_return_type(type_repr = "Scalar"))]
+    fn __mul__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "Scalar | builtins.float | numpy.number[typing.Any]",
+            imports = ("builtins", "numpy", "typing")
+        ))]
+        rhs: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        self.binary_op(py, rhs, BinaryOp::Mul, false)
     }
 
+    #[gen_stub(override_return_type(type_repr = "Scalar"))]
     fn __rmul__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        if let Ok(v) = lhs.extract::<f32>() {
-            return Py::new(
-                py,
-                PyScalar {
-                    inner: v * &self.inner,
-                },
-            )
-            .map(Py::into_any);
-        }
-        Ok(py.NotImplemented())
+        self.binary_op(py, lhs, BinaryOp::Mul, true)
     }
 }
 
@@ -148,6 +145,53 @@ impl PyScalar {
 #[derive(Clone)]
 pub struct PyRaster {
     pub(crate) inner: Raster,
+}
+
+impl PyRaster {
+    fn with_view<T>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(RasterView<'_>) -> PyResult<T>,
+    ) -> PyResult<T> {
+        if let Some(view) = self.inner.as_view() {
+            return f(view);
+        }
+        let materialized = self.compute(py)?;
+        let view = materialized.inner.as_view().ok_or_else(|| {
+            PyValueError::new_err("compute() did not produce a materialized buffer")
+        })?;
+        f(view)
+    }
+
+    fn binary_op(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: BinaryOp,
+        reversed: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let inner = if !reversed && let Ok(r) = other.extract::<PyRef<'_, PyRaster>>() {
+            self.inner
+                .combine_with_span(&r.inner, op.expr_fn(), py_caller_span(py))
+        } else if let Ok(s) = other.extract::<PyRef<'_, PyScalar>>() {
+            match (op, reversed) {
+                (BinaryOp::Add, false) => &self.inner + &s.inner,
+                (BinaryOp::Add, true) => &s.inner + &self.inner,
+                (BinaryOp::Mul, false) => &self.inner * &s.inner,
+                (BinaryOp::Mul, true) => &s.inner * &self.inner,
+            }
+        } else if let Ok(v) = other.extract::<f32>() {
+            match (op, reversed) {
+                (BinaryOp::Add, false) => &self.inner + v,
+                (BinaryOp::Add, true) => v + &self.inner,
+                (BinaryOp::Mul, false) => &self.inner * v,
+                (BinaryOp::Mul, true) => v * &self.inner,
+            }
+        } else {
+            return Ok(py.NotImplemented());
+        };
+        Py::new(py, PyRaster { inner }).map(Py::into_any)
+    }
 }
 
 #[gen_stub_pymethods]
@@ -163,12 +207,15 @@ impl PyRaster {
         dtype_name(self.inner.dtype())
     }
 
+    /// Whether this raster owns a materialized internal buffer (`False` for lazy
+    /// expressions and zero-copy external views).
     #[getter]
     fn is_materialized(&self) -> bool {
         self.inner.is_materialized()
     }
 
-    fn label(&self) -> Option<String> {
+    #[getter]
+    fn name(&self) -> Option<String> {
         self.inner.label().map(str::to_owned)
     }
 
@@ -182,8 +229,7 @@ impl PyRaster {
     /// Compile and execute this lazy raster using the active `config` / `exec_config`,
     /// releasing the GIL during computation.
     fn compute(&self, py: Python<'_>) -> PyResult<PyRaster> {
-        let build_cfg = active_build_config(py)?;
-        let exec_cfg = active_exec_config(py)?;
+        let (build_cfg, exec_cfg) = active_configs(py)?;
         let inner = py
             .detach(|| self.inner.compute_with_config(&build_cfg, &exec_cfg))
             .map_err(to_py_err)?;
@@ -196,14 +242,7 @@ impl PyRaster {
         imports = ("numpy", "numpy.typing")
     ))]
     fn to_numpy_parts(&self, py: Python<'_>) -> PyResult<PyRasterOutput> {
-        if let Some(view) = self.inner.as_view() {
-            return view_to_numpy_parts(py, view);
-        }
-        let materialized = self.compute(py)?;
-        let view = materialized.inner.as_view().ok_or_else(|| {
-            PyValueError::new_err("compute() did not produce a materialized buffer")
-        })?;
-        view_to_numpy_parts(py, view)
+        self.with_view(py, |view| view_to_numpy_parts(py, view))
     }
 
     /// Return a `float32` NumPy array with invalid cells filled with `nodata`
@@ -214,14 +253,7 @@ impl PyRaster {
         imports = ("numpy", "numpy.typing")
     ))]
     fn to_numpy(&self, py: Python<'_>, nodata: f32) -> PyResult<Py<PyArray2<f32>>> {
-        if let Some(view) = self.inner.as_view() {
-            return view_to_numpy_filled(py, view, nodata);
-        }
-        let materialized = self.compute(py)?;
-        let view = materialized.inner.as_view().ok_or_else(|| {
-            PyValueError::new_err("compute() did not produce a materialized buffer")
-        })?;
-        view_to_numpy_filled(py, view, nodata)
+        self.with_view(py, |view| view_to_numpy_filled(py, view, nodata))
     }
 
     /// Return a `numpy.ma.MaskedArray`, inverting `valid_mask` to NumPy's
@@ -250,112 +282,22 @@ impl PyRaster {
 
     #[gen_stub(override_return_type(type_repr = "Raster"))]
     fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
-            return Py::new(
-                py,
-                PyRaster {
-                    inner: self.inner.add_with_span(&r.inner, py_caller_span(py)),
-                },
-            )
-            .map(Py::into_any);
-        }
-        if let Ok(s) = rhs.extract::<PyRef<'_, PyScalar>>() {
-            return Py::new(
-                py,
-                PyRaster {
-                    inner: &self.inner + &s.inner,
-                },
-            )
-            .map(Py::into_any);
-        }
-        if let Ok(v) = rhs.extract::<f32>() {
-            return Py::new(
-                py,
-                PyRaster {
-                    inner: &self.inner + v,
-                },
-            )
-            .map(Py::into_any);
-        }
-        Ok(py.NotImplemented())
+        self.binary_op(py, rhs, BinaryOp::Add, false)
     }
 
     #[gen_stub(override_return_type(type_repr = "Raster"))]
     fn __radd__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        if let Ok(s) = lhs.extract::<PyRef<'_, PyScalar>>() {
-            return Py::new(
-                py,
-                PyRaster {
-                    inner: &s.inner + &self.inner,
-                },
-            )
-            .map(Py::into_any);
-        }
-        if let Ok(v) = lhs.extract::<f32>() {
-            return Py::new(
-                py,
-                PyRaster {
-                    inner: v + &self.inner,
-                },
-            )
-            .map(Py::into_any);
-        }
-        Ok(py.NotImplemented())
+        self.binary_op(py, lhs, BinaryOp::Add, true)
     }
 
     #[gen_stub(override_return_type(type_repr = "Raster"))]
     fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        if let Ok(r) = rhs.extract::<PyRef<'_, PyRaster>>() {
-            return Py::new(
-                py,
-                PyRaster {
-                    inner: self.inner.mul_with_span(&r.inner, py_caller_span(py)),
-                },
-            )
-            .map(Py::into_any);
-        }
-        if let Ok(s) = rhs.extract::<PyRef<'_, PyScalar>>() {
-            return Py::new(
-                py,
-                PyRaster {
-                    inner: &self.inner * &s.inner,
-                },
-            )
-            .map(Py::into_any);
-        }
-        if let Ok(v) = rhs.extract::<f32>() {
-            return Py::new(
-                py,
-                PyRaster {
-                    inner: &self.inner * v,
-                },
-            )
-            .map(Py::into_any);
-        }
-        Ok(py.NotImplemented())
+        self.binary_op(py, rhs, BinaryOp::Mul, false)
     }
 
     #[gen_stub(override_return_type(type_repr = "Raster"))]
     fn __rmul__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        if let Ok(s) = lhs.extract::<PyRef<'_, PyScalar>>() {
-            return Py::new(
-                py,
-                PyRaster {
-                    inner: &s.inner * &self.inner,
-                },
-            )
-            .map(Py::into_any);
-        }
-        if let Ok(v) = lhs.extract::<f32>() {
-            return Py::new(
-                py,
-                PyRaster {
-                    inner: v * &self.inner,
-                },
-            )
-            .map(Py::into_any);
-        }
-        Ok(py.NotImplemented())
+        self.binary_op(py, lhs, BinaryOp::Mul, true)
     }
 
     fn __bool__(&self) -> PyResult<bool> {

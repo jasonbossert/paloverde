@@ -76,7 +76,7 @@ fn borrow_numpy_views<'py>(
 
 /// Thread-safe compiled native plan; releases the GIL in `run()`.
 #[gen_stub_pyclass]
-#[pyclass(name = "CompiledPlan", module = "paloverde._paloverde")]
+#[pyclass(name = "CompiledPlan", module = "paloverde._paloverde.ir")]
 pub struct PyCompiledPlan {
     inner: CompiledPlan,
 }
@@ -124,7 +124,7 @@ impl PyCompiledPlan {
     }
 }
 
-#[gen_stub_pyfunction]
+#[gen_stub_pyfunction(module = "paloverde._paloverde.ir")]
 #[pyfunction]
 #[pyo3(signature = (expr, rasters, scalars=None, math_mode=PyMathMode::Strict))]
 pub fn compile(

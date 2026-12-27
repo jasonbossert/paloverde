@@ -180,16 +180,36 @@ impl Raster {
         None
     }
 
-    /// Add two rasters while attaching an explicit caller `SourceSpan`
-    /// (e.g. a Python frame captured by FFI bindings).
-    pub fn add_with_span(&self, rhs: &Raster, span: Option<SourceSpan>) -> Raster {
-        self.combine_raster_with_span(rhs, |a, b| Expr::new(ExprKind::Add(a, b)), span)
-    }
+    /// Combine two rasters with a binary expression builder and an explicit
+    /// caller `SourceSpan` (e.g. a Python frame captured by FFI bindings).
+    #[doc(hidden)]
+    pub fn combine_with_span(
+        &self,
+        rhs: &Raster,
+        op: fn(Expr, Expr) -> Expr,
+        span: Option<SourceSpan>,
+    ) -> Raster {
+        let error = if let Some(err) = &self.error {
+            Some(Arc::clone(err))
+        } else if let Some(err) = &rhs.error {
+            Some(Arc::clone(err))
+        } else {
+            check_grid_compatible(self.grid, rhs.grid, span.clone()).map(Arc::new)
+        };
 
-    /// Multiply two rasters while attaching an explicit caller `SourceSpan`
-    /// (e.g. a Python frame captured by FFI bindings).
-    pub fn mul_with_span(&self, rhs: &Raster, span: Option<SourceSpan>) -> Raster {
-        self.combine_raster_with_span(rhs, |a, b| Expr::new(ExprKind::Mul(a, b)), span)
+        let raw_expr = op(self.expr.clone(), rhs.expr.clone());
+        let expr = match span {
+            Some(s) => raw_expr.with_span(s),
+            None => raw_expr,
+        };
+
+        Raster {
+            expr,
+            grid: self.grid,
+            label: None,
+            error,
+            materialized: None,
+        }
     }
 
     pub fn validate(&self) -> std::result::Result<(), ValidationReport> {
@@ -238,36 +258,7 @@ impl Raster {
 impl Raster {
     #[track_caller]
     fn combine_raster(&self, rhs: &Raster, op: fn(Expr, Expr) -> Expr) -> Raster {
-        self.combine_raster_with_span(rhs, op, Some(SourceSpan::caller()))
-    }
-
-    fn combine_raster_with_span(
-        &self,
-        rhs: &Raster,
-        op: fn(Expr, Expr) -> Expr,
-        span: Option<SourceSpan>,
-    ) -> Raster {
-        let error = if let Some(err) = &self.error {
-            Some(Arc::clone(err))
-        } else if let Some(err) = &rhs.error {
-            Some(Arc::clone(err))
-        } else {
-            check_grid_compatible(self.grid, rhs.grid, span.clone()).map(Arc::new)
-        };
-
-        let raw_expr = op(self.expr.clone(), rhs.expr.clone());
-        let expr = match span {
-            Some(s) => raw_expr.with_span(s),
-            None => raw_expr,
-        };
-
-        Raster {
-            expr,
-            grid: self.grid,
-            label: None,
-            error,
-            materialized: None,
-        }
+        self.combine_with_span(rhs, op, Some(SourceSpan::caller()))
     }
 
     #[track_caller]
@@ -358,11 +349,19 @@ impl Scalar {
     }
 
     pub fn item(&self) -> Result<Option<f32>> {
+        self.item_with_config(&BuildConfig::default(), &ExecConfig::default())
+    }
+
+    pub fn item_with_config(
+        &self,
+        build_cfg: &BuildConfig,
+        exec_cfg: &ExecConfig,
+    ) -> Result<Option<f32>> {
         if let ExprKind::ConstF32(v) = self.expr.kind() {
             return Ok(Some(*v));
         }
 
-        match eval_expr(&self.expr, &BuildConfig::default(), &ExecConfig::default())? {
+        match eval_expr(&self.expr, build_cfg, exec_cfg)? {
             EvalResult::ScalarF32(v) => Ok(Some(v)),
             EvalResult::Raster(_) => Err(PaloverdeError::Execution(
                 "expected scalar output from Scalar::item()".to_string(),
@@ -764,7 +763,11 @@ mod tests {
         let a = Raster::from_slice(&[0.0; 4], (2, 2)).unwrap();
         let b = Raster::from_slice(&[0.0; 6], (3, 2)).unwrap();
 
-        let bad = a.add_with_span(&b, Some(SourceSpan::new("pipeline.py".to_string(), 42, 0)));
+        let bad = a.combine_with_span(
+            &b,
+            |x, y| x + y,
+            Some(SourceSpan::new("pipeline.py".to_string(), 42, 0)),
+        );
         let msg = bad.compute().unwrap_err().to_string();
         assert!(msg.starts_with("validation failed with 1 error(s):"));
         assert!(!msg.contains("validation failed: validation failed"));

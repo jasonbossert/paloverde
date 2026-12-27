@@ -30,24 +30,21 @@ impl From<PyMathMode> for MathMode {
     }
 }
 
-pub(crate) fn active_build_config(py: Python<'_>) -> PyResult<BuildConfig> {
+pub(crate) fn active_configs(py: Python<'_>) -> PyResult<(BuildConfig, ExecConfig)> {
     let cfg_mod = py.import("paloverde.config")?;
-    let cfg = cfg_mod.call_method0("current_build_config")?;
-    let math_mode: PyMathMode = cfg.getattr("math_mode")?.extract()?;
-    Ok(BuildConfig {
-        math_mode: math_mode.into(),
-    })
-}
 
-pub(crate) fn active_exec_config(py: Python<'_>) -> PyResult<ExecConfig> {
-    let cfg_mod = py.import("paloverde.config")?;
-    let cfg = cfg_mod.call_method0("current_exec_config")?;
-    let tile_size: (usize, usize) = cfg.getattr("tile_size")?.extract()?;
-    let threads: Option<usize> = cfg.getattr("threads")?.extract()?;
-    let memory_limit: Option<usize> = cfg.getattr("memory_limit")?.extract()?;
-    Ok(ExecConfig {
-        tile_size,
-        threads,
-        memory_limit,
-    })
+    let build_obj = cfg_mod.call_method0("current_build_config")?;
+    let math_mode: PyMathMode = build_obj.getattr("math_mode")?.extract()?;
+    let build_cfg = BuildConfig {
+        math_mode: math_mode.into(),
+    };
+
+    let exec_obj = cfg_mod.call_method0("current_exec_config")?;
+    let exec_cfg = ExecConfig {
+        tile_size: exec_obj.getattr("tile_size")?.extract()?,
+        threads: exec_obj.getattr("threads")?.extract()?,
+        memory_limit: exec_obj.getattr("memory_limit")?.extract()?,
+    };
+
+    Ok((build_cfg, exec_cfg))
 }

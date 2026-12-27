@@ -1,8 +1,9 @@
+import math
+
 import numpy as np
 import pytest
 
 import paloverde as pv
-from paloverde._paloverde import Raster, Scalar, from_numpy
 
 
 def test_math_mode_is_hashable() -> None:
@@ -11,17 +12,25 @@ def test_math_mode_is_hashable() -> None:
 
 
 def test_scalar_constant_arithmetic_and_item() -> None:
-    s = Scalar.constant(2.0)
+    s = pv.Scalar.constant(2.0)
     assert s.dtype == "float32"
     assert s.item() == 2.0
 
-    expr = (2.0 * s + 3.0) * Scalar.constant(4.0)
-    assert isinstance(expr, Scalar)
+    expr = (2.0 * s + 3.0) * pv.Scalar.constant(4.0)
+    assert isinstance(expr, pv.Scalar)
     assert expr.dtype == "float32"
     assert expr.item() == 28.0
 
+    # Scalar.item() respects active pv.config(math_mode=...).
+    nan_zero = pv.Scalar.constant(float("nan")) * 0.0
+    with pv.config(math_mode=pv.MathMode.Strict):
+        strict_val = nan_zero.item()
+        assert strict_val is not None and math.isnan(strict_val)
+    with pv.config(math_mode=pv.MathMode.Fast):
+        assert nan_zero.item() == 0.0
+
     with pytest.raises(TypeError, match="unsupported operand type"):
-        _ = s + "bad"  # type: ignore[operator]
+        _ = s + "bad"  # ty: ignore[unsupported-operator]
 
 
 def test_from_numpy_arithmetic_compute_and_exports() -> None:
@@ -29,14 +38,14 @@ def test_from_numpy_arithmetic_compute_and_exports() -> None:
     dem_mask = np.array([[True, True], [False, True]], dtype=bool)
     bias_arr = np.array([[0.5, 1.0], [2.0, -1.0]], dtype=np.float32)
 
-    dem = from_numpy(dem_arr, valid_mask=dem_mask, name="dem")
-    bias = from_numpy(bias_arr, name="bias")
+    dem = pv.from_numpy(dem_arr, valid_mask=dem_mask, name="dem")
+    bias = pv.from_numpy(bias_arr, name="bias")
 
-    assert isinstance(dem, Raster)
+    assert isinstance(dem, pv.Raster)
     assert dem.shape == (2, 2)
     assert dem.dtype == "float32"
     assert dem.is_materialized
-    assert dem.label() == "dem"
+    assert dem.name == "dem"
 
     shared = dem * 2.0 + bias
     expr = shared * shared
@@ -71,8 +80,8 @@ def test_masked_array_round_trip_and_fortran_copy() -> None:
     arr = np.asfortranarray(np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32))
     ma_in = np.ma.array(arr, mask=[[False, True], [False, False]])
 
-    r = from_numpy(ma_in, name="masked")
-    out = (r * Scalar.constant(3.0)).compute()
+    r = pv.from_numpy(ma_in, name="masked")
+    out = (r * pv.Scalar.constant(3.0)).compute()
     ma_out = out.to_masked_array()
 
     assert np.ma.isMaskedArray(ma_out)
@@ -84,8 +93,8 @@ def test_masked_array_round_trip_and_fortran_copy() -> None:
 
 
 def test_from_numpy_validation_and_mismatch() -> None:
-    a = from_numpy(np.ones((2, 2), dtype=np.float32))
-    b = from_numpy(np.ones((3, 2), dtype=np.float32))
+    a = pv.from_numpy(np.ones((2, 2), dtype=np.float32))
+    b = pv.from_numpy(np.ones((3, 2), dtype=np.float32))
 
     bad = a + b
     with pytest.raises(ValueError, match="mismatch"):
@@ -94,16 +103,16 @@ def test_from_numpy_validation_and_mismatch() -> None:
         bad.compute()
 
     with pytest.raises(ValueError, match="2D"):
-        from_numpy(np.ones((4,), dtype=np.float32))
+        pv.from_numpy(np.ones((4,), dtype=np.float32))
 
     with pytest.raises(ValueError, match="MaskedArray"):
-        from_numpy(
+        pv.from_numpy(
             np.ma.array(np.ones((2, 2), dtype=np.float32), mask=False),
             valid_mask=np.ones((2, 2), dtype=bool),
         )
 
     with pytest.raises(ValueError, match="read-only"):
-        from_numpy(np.ones((2, 2), dtype=np.float32), copy=False)
+        pv.from_numpy(np.ones((2, 2), dtype=np.float32), copy=False)
 
 
 def test_from_numpy_zero_copy_modes() -> None:
@@ -111,13 +120,13 @@ def test_from_numpy_zero_copy_modes() -> None:
     ro = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
     ro.setflags(write=False)
 
-    r_auto = from_numpy(ro, copy="auto", name="ro_auto")
+    r_auto = pv.from_numpy(ro, copy="auto", name="ro_auto")
     assert not r_auto.is_materialized
     assert r_auto.shape == (2, 2)
-    assert r_auto.label() == "ro_auto"
+    assert r_auto.name == "ro_auto"
     np.testing.assert_array_equal((r_auto * 2.0).to_numpy(), ro * 2.0)
 
-    r_nocopy = from_numpy(
+    r_nocopy = pv.from_numpy(
         ro,
         valid_mask=np.array([[True, False], [True, True]], dtype=bool),
         copy=False,
@@ -133,110 +142,117 @@ def test_from_numpy_zero_copy_modes() -> None:
     )
 
     # copy=True forces an owned materialized copy even for read-only C-contiguous inputs.
-    r_copy = from_numpy(ro, copy=True)
+    r_copy = pv.from_numpy(ro, copy=True)
     assert r_copy.is_materialized
 
     # Writable or Fortran-order arrays fall back to copying under copy="auto",
     # and fail loudly under copy=False.
     rw = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
-    assert from_numpy(rw, copy="auto").is_materialized
+    assert pv.from_numpy(rw, copy="auto").is_materialized
     with pytest.raises(ValueError, match="setflags"):
-        from_numpy(rw, copy=False)
+        pv.from_numpy(rw, copy=False)
 
     f_ro = np.asfortranarray(ro)
     f_ro.setflags(write=False)
-    assert from_numpy(f_ro, copy="auto").is_materialized
+    assert pv.from_numpy(f_ro, copy="auto").is_materialized
     with pytest.raises(ValueError, match="C-contiguous"):
-        from_numpy(f_ro, copy=False)
+        pv.from_numpy(f_ro, copy=False)
 
 
-def test_from_numpy_zero_copy_hardening_and_edge_cases() -> None:
+def test_from_numpy_zero_copy_base_mutability() -> None:
     # Read-only view of a writable base must NOT be zero-copied.
     base = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
     ro_view_of_rw = base[:]
     ro_view_of_rw.setflags(write=False)
 
-    r_view_auto = from_numpy(ro_view_of_rw, copy="auto")
+    r_view_auto = pv.from_numpy(ro_view_of_rw, copy="auto")
     assert r_view_auto.is_materialized
     base[0, 0] = 999.0
     np.testing.assert_array_equal(
         r_view_auto.to_numpy(), np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
     )
     with pytest.raises(ValueError, match="writable base"):
-        from_numpy(ro_view_of_rw, copy=False)
+        pv.from_numpy(ro_view_of_rw, copy=False)
 
     # Read-only view of a read-only base IS safe to zero-copy.
     ro_base = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
     ro_base.setflags(write=False)
     ro_view = ro_base[:]
-    assert not from_numpy(ro_view, copy="auto").is_materialized
-    assert not from_numpy(ro_view, copy=False).is_materialized
+    assert not pv.from_numpy(ro_view, copy="auto").is_materialized
+    assert not pv.from_numpy(ro_view, copy=False).is_materialized
 
-    # Misaligned read-only C-contiguous float32 view of a read-only ndarray falls back
-    # under copy="auto" and raises an alignment error under copy=False.
+
+def test_from_numpy_zero_copy_alignment_strides_and_dtype() -> None:
+    # Misaligned read-only C-contiguous float32 view falls back under copy="auto".
     raw_nd = np.zeros(17, dtype=np.uint8)
     raw_nd.setflags(write=False)
     unaligned = raw_nd[1:].view(np.float32).reshape(2, 2)
     assert unaligned.flags.c_contiguous
     assert not unaligned.flags.aligned
-    assert from_numpy(unaligned, copy="auto").is_materialized
+    assert pv.from_numpy(unaligned, copy="auto").is_materialized
     with pytest.raises(ValueError, match="aligned"):
-        from_numpy(unaligned, copy=False)
+        pv.from_numpy(unaligned, copy=False)
 
     # Strided / sliced read-only array falls back under copy="auto", fails under copy=False.
     big = np.arange(16, dtype=np.float32).reshape(4, 4)
     big.setflags(write=False)
     strided = big[::2, ::2]
-    assert from_numpy(strided, copy="auto").is_materialized
+    assert pv.from_numpy(strided, copy="auto").is_materialized
     with pytest.raises(ValueError, match="C-contiguous"):
-        from_numpy(strided, copy=False)
+        pv.from_numpy(strided, copy=False)
 
     # float64 / int32 arrays coerce cleanly under copy="auto", fail under copy=False.
     for dtype in (np.float64, np.int32):
         arr = np.array([[1, 2], [3, 4]], dtype=dtype)
         arr.setflags(write=False)
-        r = from_numpy(arr, copy="auto")
+        r = pv.from_numpy(arr, copy="auto")
         assert r.is_materialized
         assert r.dtype == "float32"
         np.testing.assert_array_equal(
             r.to_numpy(), np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
         )
         with pytest.raises(ValueError, match="float32"):
-            from_numpy(arr, copy=False)
+            pv.from_numpy(arr, copy=False)
 
-    # Zero-sized read-only arrays work under both copy="auto" and copy=False.
+
+def test_from_numpy_zero_sized_and_unmasked_masked_array() -> None:
     for shape in ((0, 0), (0, 5), (5, 0)):
         z = np.empty(shape, dtype=np.float32)
         z.setflags(write=False)
-        rz = from_numpy(z, copy=False)
+        rz = pv.from_numpy(z, copy=False)
         assert rz.shape == shape
         out = (rz * 2.0).compute()
         assert out.shape == shape
 
-    # Unmasked MaskedArray skips allocating a validity mask.
     ma_nomask = np.ma.array(np.ones((2, 2), dtype=np.float32), mask=np.ma.nomask)
-    r_nomask = from_numpy(ma_nomask)
+    r_nomask = pv.from_numpy(ma_nomask)
     vals, valid = r_nomask.to_numpy_parts()
     assert valid is None
     np.testing.assert_array_equal(vals, np.ones((2, 2), dtype=np.float32))
     assert r_nomask.to_masked_array().mask is np.ma.nomask
 
-    # Invalid copy modes, MaskedArray with copy=False, bad valid_mask shapes, lazy Raster input.
+
+def test_from_numpy_invalid_arguments_and_external_leaf_guards() -> None:
+    ro_base = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    ro_base.setflags(write=False)
+    ma_nomask = np.ma.array(np.ones((2, 2), dtype=np.float32), mask=np.ma.nomask)
+    r_nomask = pv.from_numpy(ma_nomask)
+
     with pytest.raises(ValueError, match="invalid copy mode"):
-        from_numpy(ro_base, copy="yes")  # ty: ignore[invalid-argument-type]
+        pv.from_numpy(ro_base, copy="yes")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="invalid copy mode"):
-        from_numpy(ro_base, copy=123)  # ty: ignore[invalid-argument-type]
+        pv.from_numpy(ro_base, copy=123)  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="MaskedArray"):
-        from_numpy(ma_nomask, copy=False)
+        pv.from_numpy(ma_nomask, copy=False)
     with pytest.raises(ValueError, match="valid_mask shape"):
-        from_numpy(ro_base, valid_mask=np.ones((3, 2), dtype=bool))
+        pv.from_numpy(ro_base, valid_mask=np.ones((3, 2), dtype=bool))
     with pytest.raises(ValueError, match="2D boolean"):
-        from_numpy(ro_base, valid_mask=np.ones((4,), dtype=bool))
+        pv.from_numpy(ro_base, valid_mask=np.ones((4,), dtype=bool))
     with pytest.raises(TypeError, match="lazy Raster"):
-        from_numpy(r_nomask * 2.0)
+        pv.from_numpy(r_nomask * 2.0)
 
     # Zero-copy external leaves are treated as concrete by __array__ and compute().
-    r_ext = from_numpy(ro_base, copy=False)
+    r_ext = pv.from_numpy(ro_base, copy=False)
     with pytest.raises(TypeError, match=r"to_numpy\(\)"):
         np.asarray(r_ext)
     with pytest.raises(TypeError, match="lazy Raster"):
@@ -247,9 +263,9 @@ def test_from_numpy_zero_copy_hardening_and_edge_cases() -> None:
 
 
 def test_python_caller_spans_and_error_tainting() -> None:
-    a = from_numpy(np.ones((2, 2), dtype=np.float32))
-    b = from_numpy(np.ones((3, 2), dtype=np.float32))
-    c = from_numpy(np.ones((1, 4), dtype=np.float32))
+    a = pv.from_numpy(np.ones((2, 2), dtype=np.float32))
+    b = pv.from_numpy(np.ones((3, 2), dtype=np.float32))
+    c = pv.from_numpy(np.ones((1, 4), dtype=np.float32))
 
     bad1 = a + b
     bad2 = bad1 * 2.0 + c
@@ -272,8 +288,12 @@ def test_python_caller_spans_and_error_tainting() -> None:
 
 def test_numpy_scalar_interop_not_implemented_and_array_kwargs() -> None:
     arr = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
-    r = from_numpy(arr)
-    s = Scalar.constant(3.0)
+    r = pv.from_numpy(arr)
+    s = pv.Scalar.constant(3.0)
+
+    # Scalar on the left delegates via Raster.__radd__ / __rmul__.
+    np.testing.assert_array_equal((s + r).to_numpy(), arr + 3.0)
+    np.testing.assert_array_equal((s * r).to_numpy(), arr * 3.0)
 
     # Reflected NumPy scalars work via __array_ufunc__ = None.
     np.testing.assert_array_equal((np.float32(2.0) + r).to_numpy(), arr + 2.0)

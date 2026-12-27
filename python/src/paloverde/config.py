@@ -11,9 +11,18 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from ._paloverde import MathMode
+
+__all__ = [
+    "BuildConfig",
+    "ExecConfig",
+    "config",
+    "current_build_config",
+    "current_exec_config",
+    "exec_config",
+]
 
 _DEFAULT_TILE_SIZE: tuple[int, int] = (64, 64)
 
@@ -36,7 +45,7 @@ def _validate_positive_int(name: str, value: object) -> None:
 class BuildConfig:
     """Immutable snapshot of semantic settings that can change math results."""
 
-    math_mode: MathMode = field(default_factory=lambda: MathMode.Strict)
+    math_mode: MathMode = MathMode.Strict
 
     def __post_init__(self) -> None:
         if not isinstance(self.math_mode, MathMode):
@@ -63,14 +72,7 @@ class ExecConfig:
                 f"tile_size must be a pair of positive integers, got {self.tile_size!r}"
             )
         for dim in self.tile_size:
-            if isinstance(dim, bool) or not isinstance(dim, int):
-                raise TypeError(
-                    f"tile_size must be a pair of positive integers, got {self.tile_size!r}"
-                )
-            if dim <= 0:
-                raise ValueError(
-                    f"tile_size must be a pair of positive integers, got {self.tile_size!r}"
-                )
+            _validate_positive_int("tile_size element", dim)
         if self.threads is not None:
             _validate_positive_int("threads", self.threads)
         if self.memory_limit is not None:
@@ -80,26 +82,24 @@ class ExecConfig:
 _DEFAULT_BUILD_CONFIG = BuildConfig()
 _DEFAULT_EXEC_CONFIG = ExecConfig()
 
-_build_config: ContextVar[BuildConfig | None] = ContextVar(
+_build_config: ContextVar[BuildConfig] = ContextVar(
     "paloverde_build_config",
-    default=None,
+    default=_DEFAULT_BUILD_CONFIG,
 )
-_exec_config: ContextVar[ExecConfig | None] = ContextVar(
+_exec_config: ContextVar[ExecConfig] = ContextVar(
     "paloverde_exec_config",
-    default=None,
+    default=_DEFAULT_EXEC_CONFIG,
 )
 
 
 def current_build_config() -> BuildConfig:
     """Return the active immutable :class:`BuildConfig` snapshot."""
-    cfg = _build_config.get()
-    return _DEFAULT_BUILD_CONFIG if cfg is None else cfg
+    return _build_config.get()
 
 
 def current_exec_config() -> ExecConfig:
     """Return the active immutable :class:`ExecConfig` snapshot."""
-    cfg = _exec_config.get()
-    return _DEFAULT_EXEC_CONFIG if cfg is None else cfg
+    return _exec_config.get()
 
 
 @contextmanager

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use numpy::{PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
 use paloverde::Raster;
 use paloverde::ir::semantic::{DataType, GridSpec, Layout};
 use paloverde::raster::{RasterBacking, RasterView};
@@ -20,29 +20,15 @@ pub(crate) fn view_to_numpy_parts(
     view: RasterView<'_>,
 ) -> PyResult<PyRasterOutput> {
     let (rows, cols) = view.grid.shape;
-    let out_arr = PyArray2::<f32>::zeros(py, [rows, cols], false);
-    // SAFETY: `out_arr` was just allocated with shape `[rows, cols]` in C-order
-    // and is uniquely owned here with the GIL held, so no other references exist.
-    unsafe {
-        out_arr
-            .as_slice_mut()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?
-            .copy_from_slice(view.values);
-    }
+    let out_arr = PyArray1::from_slice(py, view.values)
+        .reshape([rows, cols])
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     let out_mask = match view.valid {
         Some(valid_bytes) => {
-            let mask_arr = PyArray2::<bool>::zeros(py, [rows, cols], false);
-            // SAFETY: `mask_arr` was just allocated with shape `[rows, cols]` in C-order
-            // and is uniquely owned here with the GIL held, so no other references exist.
-            let dst = unsafe {
-                mask_arr
-                    .as_slice_mut()
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
-            };
-            for (d, s) in dst.iter_mut().zip(valid_bytes.iter()) {
-                *d = *s != 0;
-            }
+            let mask_arr = PyArray1::from_iter(py, valid_bytes.iter().map(|&b| b != 0))
+                .reshape([rows, cols])
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
             Some(mask_arr.unbind())
         }
         None => None,
@@ -57,26 +43,19 @@ pub(crate) fn view_to_numpy_filled(
     nodata: f32,
 ) -> PyResult<Py<PyArray2<f32>>> {
     let (rows, cols) = view.grid.shape;
-    let out_arr = PyArray2::<f32>::zeros(py, [rows, cols], false);
-    // SAFETY: `out_arr` was just allocated with shape `[rows, cols]` in C-order
-    // and is uniquely owned here with the GIL held, so no other references exist.
-    let dst = unsafe {
-        out_arr
-            .as_slice_mut()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?
-    };
-    match view.valid {
-        Some(valid_bytes) => {
-            for ((d, &v), &ok) in dst
-                .iter_mut()
-                .zip(view.values.iter())
+    let flat = match view.valid {
+        Some(valid_bytes) => PyArray1::from_iter(
+            py,
+            view.values
+                .iter()
                 .zip(valid_bytes.iter())
-            {
-                *d = if ok != 0 { v } else { nodata };
-            }
-        }
-        None => dst.copy_from_slice(view.values),
-    }
+                .map(|(&v, &ok)| if ok != 0 { v } else { nodata }),
+        ),
+        None => PyArray1::from_slice(py, view.values),
+    };
+    let out_arr = flat
+        .reshape([rows, cols])
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(out_arr.unbind())
 }
 
@@ -91,7 +70,7 @@ fn parse_copy_mode(copy: Option<&Bound<'_, PyAny>>) -> PyResult<CopyMode> {
     let Some(copy_obj) = copy else {
         return Ok(CopyMode::Auto);
     };
-    if let Ok(s) = copy_obj.extract::<String>() {
+    if let Ok(s) = copy_obj.extract::<&str>() {
         if s == "auto" {
             return Ok(CopyMode::Auto);
         }
@@ -156,110 +135,84 @@ impl RasterBacking for NumpyBacking {
     }
 }
 
+struct ZeroCopySource {
+    shape: (usize, usize),
+    ptr: *const f32,
+    len: usize,
+}
+
 /// Walk `arr.base` to verify that `arr` and every backing `ndarray` ancestor are
 /// read-only down to an owning `ndarray` (rejecting read-only views of writable
 /// arrays or mutable non-`ndarray` buffers such as `bytearray` / `mmap`).
-fn is_immutably_backed(arr: &Bound<'_, PyAny>) -> PyResult<bool> {
+fn check_immutably_backed(arr: &Bound<'_, PyAny>) -> PyResult<Result<(), &'static str>> {
     let py = arr.py();
     let ndarray_type = py.import("numpy")?.getattr("ndarray")?;
     let mut cur = arr.clone();
 
-    for _ in 0..64 {
+    for depth in 0..64 {
         let flags = cur.getattr("flags")?;
         let writeable: bool = flags.getattr("writeable")?.extract()?;
         if writeable {
-            return Ok(false);
+            let reason = if depth == 0 {
+                "copy=False requires a read-only array; \
+                 call arr.setflags(write=False) or use copy=\"auto\""
+            } else {
+                "copy=False requires an array whose underlying buffer is read-only \
+                 (not a view of a writable base); mark the base array read-only or use copy=\"auto\""
+            };
+            return Ok(Err(reason));
         }
         let owndata: bool = flags.getattr("owndata")?.extract()?;
         let base = cur.getattr("base")?;
         if owndata && base.is_none() {
-            return Ok(true);
+            return Ok(Ok(()));
         }
         if base.is_none() || !base.is_instance(&ndarray_type)? {
-            return Ok(false);
-        }
-        cur = base;
-    }
-
-    Ok(false)
-}
-
-fn try_build_external_backing(
-    arr: &Bound<'_, PyAny>,
-    valid_mask: Option<&Bound<'_, PyAny>>,
-    strict: bool,
-) -> PyResult<Option<Arc<dyn RasterBacking>>> {
-    let readonly: PyReadonlyArray2<'_, f32> = match arr.extract() {
-        Ok(r) => r,
-        Err(_) => {
-            if strict {
-                return Err(PyValueError::new_err(
-                    "copy=False requires a read-only, C-contiguous 2D float32 array; \
-                     use copy=\"auto\" or convert with np.ascontiguousarray(arr, dtype=np.float32)",
-                ));
-            }
-            return Ok(None);
-        }
-    };
-
-    if !readonly.is_c_contiguous() {
-        if strict {
-            return Err(PyValueError::new_err(
-                "copy=False requires a C-contiguous array; \
-                 use copy=\"auto\" or np.ascontiguousarray(arr)",
-            ));
-        }
-        return Ok(None);
-    }
-
-    let writeable: bool = arr.getattr("flags")?.getattr("writeable")?.extract()?;
-    if writeable {
-        if strict {
-            return Err(PyValueError::new_err(
-                "copy=False requires a read-only array; \
-                 call arr.setflags(write=False) or use copy=\"auto\"",
-            ));
-        }
-        return Ok(None);
-    }
-
-    if !is_immutably_backed(arr)? {
-        if strict {
-            return Err(PyValueError::new_err(
+            return Ok(Err(
                 "copy=False requires an array whose underlying buffer is read-only \
                  (not a view of a writable base); mark the base array read-only or use copy=\"auto\"",
             ));
         }
-        return Ok(None);
+        cur = base;
     }
 
-    let shape = readonly.shape();
-    let expected_shape = (shape[0], shape[1]);
-    let slice = match readonly.as_slice() {
-        Ok(s) => s,
-        Err(_) => {
-            if strict {
-                return Err(PyValueError::new_err(
-                    "copy=False requires a C-contiguous, aligned array; \
-                     use copy=\"auto\" or np.ascontiguousarray(arr)",
-                ));
-            }
-            return Ok(None);
-        }
-    };
-    let valid = match valid_mask {
-        Some(mask_obj) => Some(extract_valid_mask_vec(mask_obj, expected_shape)?),
-        None => None,
+    Ok(Err(
+        "copy=False requires an array whose underlying buffer is read-only \
+         (not a view of a writable base); mark the base array read-only or use copy=\"auto\"",
+    ))
+}
+
+fn check_zero_copy_source(
+    arr: &Bound<'_, PyAny>,
+) -> PyResult<Result<ZeroCopySource, &'static str>> {
+    let Ok(readonly) = arr.extract::<PyReadonlyArray2<'_, f32>>() else {
+        return Ok(Err(
+            "copy=False requires a read-only, C-contiguous 2D float32 array; \
+             use copy=\"auto\" or convert with np.ascontiguousarray(arr, dtype=np.float32)",
+        ));
     };
 
-    let grid = GridSpec::new(Layout::RowMajor, DataType::F32, expected_shape);
-    Ok(Some(Arc::new(NumpyBacking {
-        _owner: arr.clone().unbind(),
-        grid,
+    // `as_slice()` also accepts Fortran-contiguous arrays, so check C-order explicitly.
+    if !readonly.is_c_contiguous() {
+        return Ok(Err("copy=False requires a C-contiguous array; \
+             use copy=\"auto\" or np.ascontiguousarray(arr)"));
+    }
+
+    if let Err(reason) = check_immutably_backed(arr)? {
+        return Ok(Err(reason));
+    }
+
+    let Ok(slice) = readonly.as_slice() else {
+        return Ok(Err("copy=False requires a C-contiguous, aligned array; \
+             use copy=\"auto\" or np.ascontiguousarray(arr)"));
+    };
+
+    let shape = readonly.shape();
+    Ok(Ok(ZeroCopySource {
+        shape: (shape[0], shape[1]),
         ptr: slice.as_ptr(),
         len: slice.len(),
-        valid,
-    })))
+    }))
 }
 
 fn extract_valid_mask_vec(
@@ -287,11 +240,13 @@ fn extract_valid_mask_vec(
 
 /// Construct a data-bound `Raster` from a 2D NumPy array or `MaskedArray`.
 ///
-/// `copy="auto"` (default) zero-copies C-contiguous, aligned `float32` arrays
-/// whose underlying `ndarray` buffer is read-only, and copies otherwise.
+/// `copy="auto"` (default, or `None`) zero-copies C-contiguous, aligned `float32`
+/// arrays whose underlying `ndarray` buffer is read-only, and copies otherwise.
 /// `copy=True` always copies; `copy=False` requires zero-copy eligibility and
 /// raises `ValueError` otherwise. Callers using zero-copy must not re-enable
 /// mutability via `arr.setflags(write=True)` while the `Raster` is live.
+///
+/// If provided, `valid_mask` is coerced to a 2D C-contiguous `bool` array.
 #[gen_stub_pyfunction]
 #[pyfunction]
 #[pyo3(signature = (arr, valid_mask=None, name=None, copy=None))]
@@ -324,57 +279,75 @@ pub fn from_numpy(
         ));
     }
 
-    if !is_masked
-        && copy_mode != CopyMode::Always
-        && let Some(backing) =
-            try_build_external_backing(arr, valid_mask, copy_mode == CopyMode::Never)?
-    {
-        let mut raster = Raster::from_backing(backing);
-        if let Some(label) = name {
-            raster = raster.with_name(label);
+    let zero_copy = if !is_masked && copy_mode != CopyMode::Always {
+        match check_zero_copy_source(arr)? {
+            Ok(src) => Some(src),
+            Err(reason) if copy_mode == CopyMode::Never => {
+                return Err(PyValueError::new_err(reason));
+            }
+            Err(_) => None,
         }
-        return Ok(PyRaster { inner: raster });
-    }
-
-    let data_obj = if is_masked {
-        ma.call_method1("getdata", (arr,))?
-    } else {
-        arr.clone()
-    };
-
-    let c_arr_obj = np.call_method1("require", (data_obj, np.getattr("float32")?, ["C", "A"]))?;
-    let c_arr: PyReadonlyArray2<'_, f32> = c_arr_obj
-        .extract()
-        .map_err(|_| PyValueError::new_err("from_numpy expects a 2D numeric array"))?;
-    let shape = c_arr.shape();
-    let expected_shape = (shape[0], shape[1]);
-    let values = c_arr
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("array must be C-contiguous and aligned"))?;
-
-    let mut raster = Raster::from_slice(values, expected_shape).map_err(to_py_err)?;
-
-    let valid_vec = if is_masked {
-        let has_masked: bool = ma.call_method1("is_masked", (arr,))?.extract()?;
-        if has_masked {
-            let np_mask = ma.call_method1("getmaskarray", (arr,))?;
-            let inverted = np.call_method1("logical_not", (np_mask,))?;
-            Some(extract_valid_mask_vec(&inverted, expected_shape)?)
-        } else {
-            None
-        }
-    } else if let Some(mask_obj) = valid_mask {
-        Some(extract_valid_mask_vec(mask_obj, expected_shape)?)
     } else {
         None
     };
 
-    if let Some(valid) = valid_vec {
-        raster = raster.with_valid_mask(valid).map_err(to_py_err)?;
-    }
+    let mut raster = if let Some(src) = zero_copy {
+        let valid = match valid_mask {
+            Some(mask_obj) => Some(extract_valid_mask_vec(mask_obj, src.shape)?),
+            None => None,
+        };
+        let grid = GridSpec::new(Layout::RowMajor, DataType::F32, src.shape);
+        let backing: Arc<dyn RasterBacking> = Arc::new(NumpyBacking {
+            _owner: arr.clone().unbind(),
+            grid,
+            ptr: src.ptr,
+            len: src.len,
+            valid,
+        });
+        Raster::from_backing(backing)
+    } else {
+        let data_obj = if is_masked {
+            ma.call_method1("getdata", (arr,))?
+        } else {
+            arr.clone()
+        };
+
+        let c_arr_obj =
+            np.call_method1("require", (data_obj, np.getattr("float32")?, ["C", "A"]))?;
+        let c_arr: PyReadonlyArray2<'_, f32> = c_arr_obj
+            .extract()
+            .map_err(|_| PyValueError::new_err("from_numpy expects a 2D numeric array"))?;
+        let shape = c_arr.shape();
+        let expected_shape = (shape[0], shape[1]);
+        let values = c_arr
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("array must be C-contiguous and aligned"))?;
+
+        let mut owned = Raster::from_slice(values, expected_shape).map_err(to_py_err)?;
+
+        let valid_vec = if is_masked {
+            let has_masked: bool = ma.call_method1("is_masked", (arr,))?.extract()?;
+            if has_masked {
+                let np_mask = ma.call_method1("getmaskarray", (arr,))?;
+                let inverted = np.call_method1("logical_not", (np_mask,))?;
+                Some(extract_valid_mask_vec(&inverted, expected_shape)?)
+            } else {
+                None
+            }
+        } else if let Some(mask_obj) = valid_mask {
+            Some(extract_valid_mask_vec(mask_obj, expected_shape)?)
+        } else {
+            None
+        };
+
+        if let Some(valid) = valid_vec {
+            owned = owned.with_valid_mask(valid).map_err(to_py_err)?;
+        }
+        owned
+    };
+
     if let Some(label) = name {
         raster = raster.with_name(label);
     }
-
     Ok(PyRaster { inner: raster })
 }

@@ -8,25 +8,12 @@ import numpy.typing
 import typing
 from . import ir
 __all__ = [
-    "CompiledPlan",
     "MathMode",
     "Raster",
     "Scalar",
-    "compile",
     "from_numpy",
     "ir",
 ]
-
-@typing.final
-class CompiledPlan:
-    r"""
-    Thread-safe compiled native plan; releases the GIL in `run()`.
-    """
-    def run(self, rasters: typing.Mapping[builtins.str, numpy.typing.NDArray[numpy.float32]], masks: dict[str, numpy.typing.NDArray[numpy.bool_]] | None = None, scalars: typing.Optional[typing.Mapping[builtins.str, builtins.float]] = None) -> tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.bool_] | None]:
-        r"""
-        Executes the compiled plan against C-contiguous float32 NumPy arrays
-        (zero-copy borrowed inside `py.detach`) and optional boolean validity masks.
-        """
 
 @typing.final
 class Raster:
@@ -39,8 +26,13 @@ class Raster:
     @property
     def dtype(self) -> builtins.str: ...
     @property
-    def is_materialized(self) -> builtins.bool: ...
-    def label(self) -> typing.Optional[builtins.str]: ...
+    def is_materialized(self) -> builtins.bool:
+        r"""
+        Whether this raster owns a materialized internal buffer (`False` for lazy
+        expressions and zero-copy external views).
+        """
+    @property
+    def name(self) -> typing.Optional[builtins.str]: ...
     def validate(self) -> None:
         r"""
         Validate metadata compatibility across all reachable nodes in the DAG.
@@ -86,28 +78,29 @@ class Scalar:
         """
     def item(self) -> typing.Optional[builtins.float]:
         r"""
-        Evaluate and return the scalar value, or `None` if all inputs are `NoData`.
+        Evaluate and return the scalar value using the active `config` / `exec_config`,
+        or `None` if all inputs are `NoData`.
         """
-    def __add__(self, rhs: typing.Any) -> typing.Any: ...
-    def __radd__(self, lhs: typing.Any) -> typing.Any: ...
-    def __mul__(self, rhs: typing.Any) -> typing.Any: ...
-    def __rmul__(self, lhs: typing.Any) -> typing.Any: ...
+    def __add__(self, rhs: Scalar | builtins.float | numpy.number[typing.Any]) -> Scalar: ...
+    def __radd__(self, lhs: typing.Any) -> Scalar: ...
+    def __mul__(self, rhs: Scalar | builtins.float | numpy.number[typing.Any]) -> Scalar: ...
+    def __rmul__(self, lhs: typing.Any) -> Scalar: ...
 
 @typing.final
 class MathMode(enum.Enum):
     Strict = ...
     Fast = ...
 
-def compile(expr: ir.Expr, rasters: typing.Mapping[builtins.str, tuple[builtins.int, builtins.int]], scalars: typing.Optional[typing.Sequence[builtins.str]] = None, math_mode: MathMode = MathMode.Strict) -> CompiledPlan: ...
-
 def from_numpy(arr: typing.Any, valid_mask: typing.Optional[typing.Any] = None, name: typing.Optional[builtins.str] = None, copy: typing.Literal['auto'] | builtins.bool | None = None) -> Raster:
     r"""
     Construct a data-bound `Raster` from a 2D NumPy array or `MaskedArray`.
     
-    `copy="auto"` (default) zero-copies C-contiguous, aligned `float32` arrays
-    whose underlying `ndarray` buffer is read-only, and copies otherwise.
+    `copy="auto"` (default, or `None`) zero-copies C-contiguous, aligned `float32`
+    arrays whose underlying `ndarray` buffer is read-only, and copies otherwise.
     `copy=True` always copies; `copy=False` requires zero-copy eligibility and
     raises `ValueError` otherwise. Callers using zero-copy must not re-enable
     mutability via `arr.setflags(write=True)` while the `Raster` is live.
+    
+    If provided, `valid_mask` is coerced to a 2D C-contiguous `bool` array.
     """
 
