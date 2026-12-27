@@ -11,7 +11,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use crate::config::active_configs;
 use crate::numpy_io::{PyRasterOutput, view_to_numpy_filled, view_to_numpy_parts};
-use crate::{dtype_name, to_py_err};
+use crate::{dtype_name, layout_name, to_py_err};
 
 #[derive(Clone, Copy)]
 enum BinaryOp {
@@ -205,6 +205,11 @@ impl PyRaster {
     #[getter]
     fn dtype(&self) -> &'static str {
         dtype_name(self.inner.dtype())
+    }
+
+    #[getter]
+    fn layout(&self) -> String {
+        layout_name(self.inner.layout())
     }
 
     /// Whether this raster owns a materialized internal buffer (`False` for lazy
