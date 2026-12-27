@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import functools
+import types
 from collections.abc import Callable
-from typing import Any, Protocol, TypeVar, overload
+from typing import Any, Generic, ParamSpec, Protocol, overload
+
+import numpy as np
 
 from ._paloverde import (
     MathMode,
@@ -15,14 +18,14 @@ from ._paloverde import (
     _symbolic_scalar_like,
     ir,
 )
-from .config import current_build_config
+from .config import config, current_build_config
 
 __all__ = ["compile"]
 
-F = TypeVar("F", bound=Callable[..., Raster])
+P = ParamSpec("P")
 
 
-class CompiledFunction(Protocol):
+class CompiledFunction(Protocol[P]):
     """Callable wrapper returned by :func:`compile` with cache inspection helpers."""
 
     @property
@@ -30,11 +33,13 @@ class CompiledFunction(Protocol):
 
     def cache_clear(self) -> None: ...
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Raster: ...
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> Raster: ...
 
 
 def _is_numeric_scalar(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float, np.number)) and not isinstance(
+        value, (bool, np.bool_)
+    )
 
 
 def _classify_arg(
@@ -43,34 +48,28 @@ def _classify_arg(
     *,
     rasters: dict[str, Raster],
     scalars: dict[str, float],
-    raster_names: list[str],
-    scalar_names: list[str],
+    math_mode_override: MathMode | None,
 ) -> tuple[tuple[Any, ...], Any]:
     if isinstance(value, Raster):
-        key = ("raster", value.dtype, value.layout)
-        trace_val = _symbolic_raster_like(value, sym_name)
         rasters[sym_name] = value
-        raster_names.append(sym_name)
-        return key, trace_val
+        return ("raster", value.dtype, value.layout), _symbolic_raster_like(
+            value, sym_name
+        )
 
     if isinstance(value, Scalar):
-        key = ("scalar", value.dtype)
-        trace_val = _symbolic_scalar_like(sym_name, value)
-        evaluated = value.item()
+        if math_mode_override is not None:
+            with config(math_mode=math_mode_override):
+                evaluated = value.item()
+        else:
+            evaluated = value.item()
         if evaluated is None:
-            raise ValueError(
-                f"scalar argument `{sym_name}` evaluated to None (NoData)"
-            )
+            raise ValueError(f"scalar argument `{sym_name}` evaluated to None (NoData)")
         scalars[sym_name] = float(evaluated)
-        scalar_names.append(sym_name)
-        return key, trace_val
+        return ("scalar", value.dtype), _symbolic_scalar_like(sym_name, value)
 
     if _is_numeric_scalar(value):
-        key = ("scalar", "float32")
-        trace_val = _symbolic_scalar_like(sym_name)
         scalars[sym_name] = float(value)
-        scalar_names.append(sym_name)
-        return key, trace_val
+        return ("scalar", "float32"), _symbolic_scalar_like(sym_name)
 
     try:
         hash(value)
@@ -81,93 +80,22 @@ def _classify_arg(
     return ("static", type(value), value), value
 
 
-def _build_wrapper(
-    fn: Callable[..., Raster],
-    *,
-    cache: bool,
-    math_mode: MathMode | None,
-) -> CompiledFunction:
-    if math_mode is not None and not isinstance(math_mode, MathMode):
-        raise TypeError(
-            f"math_mode must be a MathMode enum value or None, got {math_mode!r}"
-        )
-
-    plan_cache: dict[tuple[Any, ...], ir.CompiledPlan] = {}
-
-    @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> Raster:
-        active_mode = (
-            current_build_config().math_mode if math_mode is None else math_mode
-        )
-
-        rasters: dict[str, Raster] = {}
-        scalars: dict[str, float] = {}
-        raster_names: list[str] = []
-        scalar_names: list[str] = []
-        trace_args: list[Any] = []
-        trace_kwargs: dict[str, Any] = {}
-        arg_keys: list[tuple[Any, ...]] = []
-        kwarg_keys: list[tuple[str, tuple[Any, ...]]] = []
-
-        for idx, value in enumerate(args):
-            sym_name = f"__arg_{idx}"
-            key, trace_val = _classify_arg(
-                sym_name,
-                value,
-                rasters=rasters,
-                scalars=scalars,
-                raster_names=raster_names,
-                scalar_names=scalar_names,
-            )
-            arg_keys.append(key)
-            trace_args.append(trace_val)
-
-        for name in sorted(kwargs):
-            sym_name = f"__kw_{name}"
-            key, trace_val = _classify_arg(
-                sym_name,
-                kwargs[name],
-                rasters=rasters,
-                scalars=scalars,
-                raster_names=raster_names,
-                scalar_names=scalar_names,
-            )
-            kwarg_keys.append((name, key))
-            trace_kwargs[name] = trace_val
-
-        cache_key = (active_mode, tuple(arg_keys), tuple(kwarg_keys))
-        plan = plan_cache.get(cache_key) if cache else None
-
-        if plan is None:
-            traced = fn(*trace_args, **trace_kwargs)
-            if not isinstance(traced, Raster):
-                raise TypeError(
-                    f"@pv.compile function must return a Raster, got {type(traced).__name__}"
-                )
-            plan = _compile_traced(
-                traced,
-                rasters=rasters,
-                scalars=scalar_names or None,
-                math_mode=active_mode,
-            )
-            if cache:
-                plan_cache[cache_key] = plan
-
-        return plan._run_handles(rasters, scalars or None)
-
-    return _CompiledWrapper(wrapper, plan_cache)
-
-
-class _CompiledWrapper:
-    """Wrapper object exposing ``cache_size`` as a live read-only property."""
+class _CompiledWrapper(Generic[P]):
+    """Callable descriptor caching shape-polymorphic compiled plans."""
 
     def __init__(
         self,
-        fn: Callable[..., Raster],
-        plan_cache: dict[tuple[Any, ...], ir.CompiledPlan],
+        fn: Callable[P, Raster],
+        *,
+        cache: bool,
+        math_mode: MathMode | None,
     ) -> None:
+        if not callable(fn):
+            raise TypeError(f"compile() expected a callable, got {type(fn).__name__}")
         self._fn = fn
-        self._plan_cache = plan_cache
+        self._cache = cache
+        self._math_mode = math_mode
+        self._plan_cache: dict[tuple[Any, ...], ir.CompiledPlan] = {}
         functools.update_wrapper(self, fn)
 
     @property
@@ -179,12 +107,70 @@ class _CompiledWrapper:
         """Discard all cached compiled plans."""
         self._plan_cache.clear()
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Raster:
-        return self._fn(*args, **kwargs)
+    def __get__(self, instance: Any, owner: type | None = None) -> Any:
+        if instance is None:
+            return self
+        return types.MethodType(self, instance)
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> Raster:
+        active_mode = (
+            current_build_config().math_mode
+            if self._math_mode is None
+            else self._math_mode
+        )
+
+        rasters: dict[str, Raster] = {}
+        scalars: dict[str, float] = {}
+        trace_args: list[Any] = []
+        trace_kwargs: dict[str, Any] = {}
+        arg_keys: list[tuple[Any, ...]] = []
+        kwarg_keys: list[tuple[str, tuple[Any, ...]]] = []
+
+        for idx, value in enumerate(args):
+            key, trace_val = _classify_arg(
+                f"__arg_{idx}",
+                value,
+                rasters=rasters,
+                scalars=scalars,
+                math_mode_override=self._math_mode,
+            )
+            arg_keys.append(key)
+            trace_args.append(trace_val)
+
+        for name in sorted(kwargs):
+            key, trace_val = _classify_arg(
+                f"__kw_{name}",
+                kwargs[name],
+                rasters=rasters,
+                scalars=scalars,
+                math_mode_override=self._math_mode,
+            )
+            kwarg_keys.append((name, key))
+            trace_kwargs[name] = trace_val
+
+        cache_key = (active_mode, tuple(arg_keys), tuple(kwarg_keys))
+        plan = self._plan_cache.get(cache_key) if self._cache else None
+
+        if plan is None:
+            traced = self._fn(*trace_args, **trace_kwargs)
+            if not isinstance(traced, Raster):
+                raise TypeError(
+                    f"@pv.compile function must return a Raster, got {type(traced).__name__}"
+                )
+            plan = _compile_traced(
+                traced,
+                rasters=rasters,
+                scalars=list(scalars) or None,
+                math_mode=active_mode,
+            )
+            if self._cache:
+                self._plan_cache[cache_key] = plan
+
+        return plan._run_handles(rasters, scalars or None)
 
 
 @overload
-def compile(fn: F, /) -> CompiledFunction: ...
+def compile(fn: Callable[P, Raster], /) -> CompiledFunction[P]: ...
 
 
 @overload
@@ -194,16 +180,16 @@ def compile(
     *,
     cache: bool = True,
     math_mode: MathMode | None = None,
-) -> Callable[[F], CompiledFunction]: ...
+) -> Callable[[Callable[P, Raster]], CompiledFunction[P]]: ...
 
 
 def compile(
-    fn: Callable[..., Raster] | None = None,
+    fn: Callable[P, Raster] | None = None,
     /,
     *,
     cache: bool = True,
     math_mode: MathMode | None = None,
-) -> CompiledFunction | Callable[[Callable[..., Raster]], CompiledFunction]:
+) -> CompiledFunction[P] | Callable[[Callable[P, Raster]], CompiledFunction[P]]:
     """Compile a Python function taking ``Raster`` / ``Scalar`` arguments.
 
     Supports both bare ``@pv.compile`` and parameterized
@@ -211,16 +197,15 @@ def compile(
     ``(math_mode, dtype, layout, static_args)`` and exclude ``(rows, cols)``,
     so calls with different raster shapes reuse the same compiled binary.
     """
-    if fn is not None:
-        if not callable(fn):
-            raise TypeError(f"compile() expected a callable, got {type(fn).__name__}")
-        return _build_wrapper(fn, cache=cache, math_mode=math_mode)
+    if math_mode is not None and not isinstance(math_mode, MathMode):
+        raise TypeError(
+            f"math_mode must be a MathMode enum value or None, got {math_mode!r}"
+        )
 
-    def decorator(target: Callable[..., Raster]) -> CompiledFunction:
-        if not callable(target):
-            raise TypeError(
-                f"compile() expected a callable, got {type(target).__name__}"
-            )
-        return _build_wrapper(target, cache=cache, math_mode=math_mode)
+    if fn is not None:
+        return _CompiledWrapper(fn, cache=cache, math_mode=math_mode)
+
+    def decorator(target: Callable[P, Raster]) -> CompiledFunction[P]:
+        return _CompiledWrapper(target, cache=cache, math_mode=math_mode)
 
     return decorator
