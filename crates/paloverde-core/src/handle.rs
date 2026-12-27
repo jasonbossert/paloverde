@@ -21,7 +21,7 @@ use crate::{
     },
     lower::lower,
     optimize::{OptBudget, optimize},
-    raster::{DataSource, RasterBuffer, RuntimeValue},
+    raster::{DataSource, RasterBacking, RasterBuffer, RuntimeValue},
 };
 
 #[derive(Debug, Clone)]
@@ -60,6 +60,18 @@ impl Raster {
             label: None,
             error: None,
             materialized: Some(buf),
+        }
+    }
+
+    pub fn from_backing(backing: Arc<dyn RasterBacking>) -> Self {
+        let grid = backing.grid();
+
+        Self {
+            expr: Expr::new(ExprKind::BoundRaster(DataSource::External(backing))),
+            grid: GridMeta::Concrete(grid),
+            label: None,
+            error: None,
+            materialized: None,
         }
     }
 
@@ -301,6 +313,10 @@ impl Scalar {
             expr: Expr::new(ExprKind::Var(name.into())),
             data_type,
         }
+    }
+
+    pub fn dtype(&self) -> DataType {
+        self.data_type
     }
 
     pub fn item(&self) -> Result<Option<f32>> {
@@ -663,6 +679,37 @@ mod tests {
             fast_out.as_buffer().unwrap().values,
             vec![2.0, 4.0, 6.0, 8.0]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn from_backing_and_scalar_dtype() -> Result<()> {
+        use crate::raster::RasterView;
+
+        #[derive(Debug)]
+        struct TestBacking(RasterBuffer);
+
+        impl RasterBacking for TestBacking {
+            fn grid(&self) -> GridSpec {
+                self.0.grid
+            }
+
+            fn as_view(&self) -> RasterView<'_> {
+                self.0.as_view()
+            }
+        }
+
+        let buf = RasterBuffer::row_major_f32(2, 2, vec![1.0, 2.0, 3.0, 4.0])?;
+        let r = Raster::from_backing(Arc::new(TestBacking(buf)));
+        assert_eq!(r.shape(), Some((2, 2)));
+        assert!(!r.is_materialized());
+
+        let s = Scalar::constant(3.0);
+        assert_eq!(s.dtype(), DataType::F32);
+
+        let out = (r * s).compute()?;
+        assert!(out.is_materialized());
+        assert_eq!(out.as_buffer().unwrap().values, vec![3.0, 6.0, 9.0, 12.0]);
         Ok(())
     }
 }

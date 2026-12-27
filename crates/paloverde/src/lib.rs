@@ -4,7 +4,7 @@
 //! compiler and execution pipeline from `paloverde-core`.
 
 pub use paloverde_core::{
-    bind, compile, error, execute,
+    bind, compile, config, error, execute,
     handle::{Raster, Scalar},
     ir::{self, semantic::MathMode},
     lower, optimize, raster,
