@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use numpy::{Element, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use paloverde::bind::bind_with_sources;
 use paloverde::compile::{CompiledPlan, compile_plan};
 use paloverde::config::{BuildConfig, ExecConfig};
@@ -24,7 +24,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pyme
 use crate::config::{PyMathMode, active_configs};
 use crate::handles::{PyRaster, PyScalar};
 use crate::ir::PyExpr;
-use crate::numpy_io::{PyRasterOutput, view_to_numpy_parts};
+use crate::numpy_io::{PyRasterOutput, c_contiguous_slice, view_to_numpy_parts};
 use crate::to_py_err;
 
 const TRACE_SENTINEL_SHAPE: (usize, usize) = (1, 1);
@@ -55,21 +55,6 @@ fn compile_expr_to_plan(
     compile_plan(&plan)
 }
 
-fn require_c_contiguous<'py, T: Element>(
-    arr: &'py PyReadonlyArray2<'py, T>,
-    kind: &str,
-    name: &str,
-) -> PyResult<&'py [T]> {
-    // `as_slice()` also accepts Fortran-contiguous arrays, so check C-order explicitly.
-    if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{kind} `{name}` must be C-contiguous"
-        )));
-    }
-    arr.as_slice()
-        .map_err(|_| PyValueError::new_err(format!("{kind} `{name}` must be C-contiguous")))
-}
-
 fn borrow_numpy_views<'py>(
     rasters: &'py HashMap<String, PyReadonlyArray2<'py, f32>>,
     masks: &'py HashMap<String, PyReadonlyArray2<'py, bool>>,
@@ -78,7 +63,7 @@ fn borrow_numpy_views<'py>(
     for (name, arr) in rasters {
         let shape = arr.shape();
         let grid = GridSpec::new(Layout::RowMajor, DataType::F32, (shape[0], shape[1]));
-        let values = require_c_contiguous(arr, "raster", name)?;
+        let values = c_contiguous_slice(arr, "raster", name)?;
 
         let valid = if let Some(mask_arr) = masks.get(name) {
             if mask_arr.shape() != shape {
@@ -88,7 +73,7 @@ fn borrow_numpy_views<'py>(
                     shape
                 )));
             }
-            let bools = require_c_contiguous(mask_arr, "mask", name)?;
+            let bools = c_contiguous_slice(mask_arr, "mask", name)?;
             // SAFETY: `bool` in Rust/NumPy is 1 byte (`0` or `1`).
             Some(unsafe { std::slice::from_raw_parts(bools.as_ptr().cast::<u8>(), bools.len()) })
         } else {
