@@ -10,25 +10,18 @@
 import numpy as np
 import paloverde as pv
 
-shared = pv.raster("dem") * pv.var("scale") + pv.raster("bias")
+dem_arr = np.array([[1.0, 2.0], [99.0, 4.0]], dtype=np.float32)
+dem_mask = np.array([[True, True], [False, True]], dtype=bool)
+bias_arr = np.array([[0.5, 1.0], [2.0, -1.0]], dtype=np.float32)
+
+dem = pv.from_numpy(dem_arr, valid_mask=dem_mask, name="dem")
+bias = pv.from_numpy(bias_arr, name="bias")
+
+shared = dem * 2.0 + bias
 expr = shared * shared
 
-plan = pv.compile(
-    expr,
-    rasters={"dem": (2, 2), "bias": (2, 2)},
-    scalars=["scale"],
-    math_mode=pv.MathMode.Strict,
-)
-
-dem = np.array([[1.0, 2.0], [99.0, 4.0]], dtype=np.float32)
-dem_mask = np.array([[True, True], [False, True]], dtype=bool)
-bias = np.array([[0.5, 1.0], [2.0, -1.0]], dtype=np.float32)
-
-out, out_mask = plan.run(
-    rasters={"dem": dem, "bias": bias},
-    masks={"dem": dem_mask},
-    scalars={"scale": 2.0},
-)
+out = expr.compute()
+values, out_mask = out.to_numpy_parts()
 ```
 
 ## Installation

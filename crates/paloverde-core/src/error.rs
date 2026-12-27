@@ -1,5 +1,6 @@
 //! Errors and validation diagnostics for paloverde.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use thiserror::Error;
@@ -10,17 +11,25 @@ pub type Result<T> = std::result::Result<T, PaloverdeError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceSpan {
-    pub file: &'static str,
+    pub file: Cow<'static, str>,
     pub line: u32,
     pub col: u32,
 }
 
 impl SourceSpan {
+    pub fn new(file: impl Into<Cow<'static, str>>, line: u32, col: u32) -> Self {
+        Self {
+            file: file.into(),
+            line,
+            col,
+        }
+    }
+
     #[track_caller]
     pub fn caller() -> Self {
         let loc = std::panic::Location::caller();
         Self {
-            file: loc.file(),
+            file: Cow::Borrowed(loc.file()),
             line: loc.line(),
             col: loc.column(),
         }
@@ -29,13 +38,17 @@ impl SourceSpan {
 
 impl fmt::Display for SourceSpan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}:{}", self.file, self.line, self.col)
+        if self.col == 0 {
+            write!(f, "{}:{}", self.file, self.line)
+        } else {
+            write!(f, "{}:{}:{}", self.file, self.line, self.col)
+        }
     }
 }
 
 #[derive(Error, Debug)]
 pub enum PaloverdeError {
-    #[error("validation failed: {0}")]
+    #[error("{0}")]
     Validation(#[from] ValidationReport),
 
     #[error("lowering error: {0}")]
