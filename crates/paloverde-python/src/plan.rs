@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 
 use numpy::{Element, PyReadonlyArray2, PyUntypedArrayMethods};
+use paloverde::Raster;
 use paloverde::bind::bind;
 use paloverde::compile::{CompiledPlan, compile_plan};
-use paloverde::execute::execute_compiled;
+use paloverde::config::{BuildConfig, ExecConfig};
+use paloverde::execute::{execute_compiled, execute_compiled_handles};
 use paloverde::ir::physical::OutputTarget;
 use paloverde::ir::semantic::{
     DataType, GridSpec, Layout, MathMode, MetadataBinding, ScalarMetadata,
@@ -17,7 +19,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 
-use crate::config::PyMathMode;
+use crate::config::{PyMathMode, active_configs};
+use crate::handles::PyRaster;
 use crate::ir::PyExpr;
 use crate::numpy_io::{PyRasterOutput, view_to_numpy_parts};
 use crate::to_py_err;
@@ -121,6 +124,38 @@ impl PyCompiledPlan {
 
         let out_buf = eval_res.into_raster().map_err(to_py_err)?;
         view_to_numpy_parts(py, out_buf.as_view())
+    }
+
+    /// Executes the compiled plan against `Raster` handles and float scalars,
+    /// materializing any lazy input rasters first using the active config.
+    /// Returns a materialized `Raster` directly without a NumPy round-trip.
+    #[pyo3(signature = (rasters, scalars=None))]
+    fn run_handles(
+        &self,
+        py: Python<'_>,
+        rasters: HashMap<String, PyRef<'_, PyRaster>>,
+        scalars: Option<HashMap<String, f32>>,
+    ) -> PyResult<PyRaster> {
+        let scalars = scalars.unwrap_or_default();
+        let handles: Vec<(String, Raster)> = rasters
+            .into_iter()
+            .map(|(name, r)| (name, r.inner.clone()))
+            .collect();
+
+        let needs_compute = handles.iter().any(|(_, r)| r.as_view().is_none());
+        let (build_cfg, exec_cfg) = if needs_compute {
+            active_configs(py)?
+        } else {
+            (BuildConfig::default(), ExecConfig::default())
+        };
+
+        let inner = py
+            .detach(|| {
+                execute_compiled_handles(&self.inner, &handles, &scalars, &build_cfg, &exec_cfg)
+            })
+            .map_err(to_py_err)?;
+
+        Ok(PyRaster { inner })
     }
 }
 

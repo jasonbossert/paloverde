@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use crate::error::{PaloverdeError, Result};
 use crate::raster::{RasterBuffer, RuntimeValue};
 
-pub use compiled::execute_compiled;
+pub use compiled::{execute_compiled, execute_compiled_handles};
 pub use reference::eval_reference;
 
 /// Result of evaluating a validated semantic IR `Graph`.

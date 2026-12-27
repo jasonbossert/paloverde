@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use crate::compile::{BufferDesc, CompiledPlan, RasterKernelFn};
+use crate::config::{BuildConfig, ExecConfig};
 use crate::error::{PaloverdeError, Result};
+use crate::handle::Raster;
 use crate::ir::physical::{BufferRole, JitSegment, OutputTarget, PhysicalPlan, Segment};
 use crate::ir::semantic::GridSpec;
 use crate::raster::{RasterBuffer, RasterView, RuntimeValue};
@@ -59,6 +61,47 @@ pub fn execute_compiled(
             Ok(EvalResult::Raster(out_buf))
         }
     }
+}
+
+/// Executes a `CompiledPlan` against `Raster` handles and float scalars.
+///
+/// Any lazy input `Raster` without an existing readable view is materialized
+/// first using `build_cfg` and `exec_cfg`. Shape, layout, and dtype
+/// compatibility are validated by [`execute_compiled`]. Returns a materialized
+/// `Raster` directly.
+pub fn execute_compiled_handles(
+    compiled: &CompiledPlan,
+    rasters: &[(String, Raster)],
+    scalars: &HashMap<String, f32>,
+    build_cfg: &BuildConfig,
+    exec_cfg: &ExecConfig,
+) -> Result<Raster> {
+    let mut materialized = Vec::with_capacity(rasters.len());
+    for (name, r) in rasters {
+        let ready = if r.as_view().is_some() {
+            r.clone()
+        } else {
+            r.compute_with_config(build_cfg, exec_cfg)?
+        };
+        materialized.push((name.as_str(), ready));
+    }
+
+    let mut rt_inputs: HashMap<String, RuntimeValue<'_>> =
+        HashMap::with_capacity(materialized.len() + scalars.len());
+    for (name, r) in &materialized {
+        let view = r.as_view().ok_or_else(|| {
+            PaloverdeError::Execution(format!(
+                "raster `{name}` could not be materialized into a readable buffer"
+            ))
+        })?;
+        rt_inputs.insert((*name).to_owned(), RuntimeValue::Raster(view));
+    }
+    for (name, val) in scalars {
+        rt_inputs.insert(name.clone(), RuntimeValue::ScalarF32(*val));
+    }
+
+    let out_buf = execute_compiled(compiled, &rt_inputs)?.into_raster()?;
+    Ok(Raster::from_buffer(out_buf))
 }
 
 type ResolvedInputs<'a> = (Vec<Option<RasterView<'a>>>, Option<(usize, usize)>);
