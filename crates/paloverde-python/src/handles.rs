@@ -6,8 +6,12 @@ use paloverde::ir::ast::Expr;
 use paloverde::raster::RasterView;
 use paloverde::{Raster, Scalar};
 use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::intern;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
+
+static SYS_GETFRAME: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 use crate::config::active_configs;
 use crate::numpy_io::{PyRasterOutput, view_to_numpy_filled, view_to_numpy_parts};
@@ -39,11 +43,19 @@ impl BinaryOp {
 }
 
 fn py_caller_span(py: Python<'_>) -> Option<SourceSpan> {
-    let sys = py.import("sys").ok()?;
-    let frame = sys.call_method1("_getframe", (0,)).ok()?;
-    let code = frame.getattr("f_code").ok()?;
-    let file: String = code.getattr("co_filename").ok()?.extract().ok()?;
-    let line: u32 = frame.getattr("f_lineno").ok()?.extract().ok()?;
+    let getframe = SYS_GETFRAME.import(py, "sys", "_getframe").ok()?;
+    let frame = getframe.call1((0,)).ok()?;
+    let code = frame.getattr(intern!(py, "f_code")).ok()?;
+    let file: String = code
+        .getattr(intern!(py, "co_filename"))
+        .ok()?
+        .extract()
+        .ok()?;
+    let line: u32 = frame
+        .getattr(intern!(py, "f_lineno"))
+        .ok()?
+        .extract()
+        .ok()?;
     Some(SourceSpan::new(file, line, 0))
 }
 
@@ -272,18 +284,12 @@ impl PyRaster {
     fn to_masked_array(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let (values, valid_mask) = self.to_numpy_parts(py)?;
         let np = py.import("numpy")?;
-        let ma = np.getattr("ma")?;
-        let kwargs = pyo3::types::PyDict::new(py);
-        match valid_mask {
-            Some(valid) => {
-                let np_mask = np.call_method1("logical_not", (valid,))?;
-                kwargs.set_item("mask", np_mask)?;
-            }
-            None => {
-                kwargs.set_item("mask", ma.getattr("nomask")?)?;
-            }
-        }
-        let masked = ma.call_method("array", (values,), Some(&kwargs))?;
+        let ma = np.getattr(intern!(py, "ma"))?;
+        let mask = match valid_mask {
+            Some(valid) => np.call_method1(intern!(py, "logical_not"), (valid,))?,
+            None => ma.getattr(intern!(py, "nomask"))?,
+        };
+        let masked = ma.call_method1(intern!(py, "MaskedArray"), (values, mask))?;
         Ok(masked.unbind())
     }
 
