@@ -1,3 +1,4 @@
+import threading
 from typing import Any
 
 import numpy as np
@@ -228,3 +229,74 @@ def test_compile_skips_unused_lazy_input() -> None:
 
     out = only_first(a, bad_lazy)
     np.testing.assert_allclose(out.to_numpy(), [[2.0, 4.0]])
+
+
+def test_compile_mask_polymorphic_zero_copy_and_aliasing() -> None:
+    @pv.compile
+    def add(a: pv.Raster, b: pv.Raster) -> pv.Raster:
+        return a + b
+
+    raw = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    raw.setflags(write=False)
+    a = pv.from_numpy(raw, copy=False)
+    b = pv.from_numpy(np.ones((2, 2), dtype=np.float32))
+
+    # Unmasked + zero-copy + aliased inputs share one compiled plan.
+    vals_alias, mask_alias = add(a, a).to_numpy_parts()
+    assert mask_alias is None
+    np.testing.assert_array_equal(vals_alias, raw * 2.0)
+
+    # Masked input reuses the same plan and propagates valid_mask.
+    valid = np.array([[True, False], [True, True]], dtype=bool)
+    a_masked = pv.from_numpy(raw, valid_mask=valid, copy=False)
+    vals_m, mask_m = add(a_masked, b).to_numpy_parts()
+    assert mask_m is not None
+    np.testing.assert_array_equal(mask_m, valid)
+    np.testing.assert_array_equal(vals_m[valid], (raw + 1.0)[valid])
+
+    # Subsequent unmasked call on the same cached plan has no mask.
+    _, mask_u = add(a, b).to_numpy_parts()
+    assert mask_u is None
+    assert add.cache_size == 1
+
+
+def test_compile_identity_and_zero_sized_shapes() -> None:
+    @pv.compile
+    def identity(x: pv.Raster) -> pv.Raster:
+        return x
+
+    normal = pv.from_numpy(np.array([[1.0, 2.0]], dtype=np.float32))
+    np.testing.assert_array_equal(identity(normal).to_numpy(), [[1.0, 2.0]])
+
+    for shape in ((0, 0), (0, 5), (5, 0)):
+        empty = pv.from_numpy(np.empty(shape, dtype=np.float32))
+        out = identity(empty)
+        assert out.shape == shape
+        assert out.to_numpy().shape == shape
+    assert identity.cache_size == 1
+
+
+def test_compile_concurrent_threads_and_config_isolation() -> None:
+    @pv.compile
+    def times_zero(x: pv.Raster) -> pv.Raster:
+        return x * 0.0
+
+    x = pv.from_numpy(np.array([[np.nan, 2.0]], dtype=np.float32))
+    barrier = threading.Barrier(2)
+    results: dict[str, np.ndarray] = {}
+
+    def worker(name: str, mode: pv.MathMode) -> None:
+        with pv.config(math_mode=mode):
+            barrier.wait()
+            results[name] = times_zero(x).to_numpy()
+
+    t1 = threading.Thread(target=worker, args=("strict", pv.MathMode.Strict))
+    t2 = threading.Thread(target=worker, args=("fast", pv.MathMode.Fast))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert np.isnan(results["strict"][0, 0])
+    assert results["fast"][0, 0] == 0.0
+    assert times_zero.cache_size == 2
