@@ -1,15 +1,16 @@
 //! Stage 2 (optional): `ir::semantic::Graph` ──▶ `ir::semantic::Graph`.
-//! Runs direct DAG optimization passes (GVN, guarded `MathMode::Fast` rewrites,
-//! and DCE) behind the pluggable `Optimizer` trait.
+//! Runs hash-consed DAG optimization passes (GVN, DCE, identity-map elimination,
+//! and guarded `MathMode::Fast` algebraic identities).
 
-mod direct;
+mod analysis;
+mod rewrite;
+
+use std::time::{Duration, Instant};
 
 use crate::error::Result;
 use crate::ir::semantic::{Graph, MathMode};
 
-pub use direct::DirectPassOptimizer;
-
-/// Resource limits for an `Optimizer` run.
+/// Resource limits for an `optimize` run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OptBudget {
     pub max_fixpoint_iters: usize,
@@ -25,24 +26,51 @@ impl Default for OptBudget {
     }
 }
 
-/// Output and backend-agnostic telemetry from an `Optimizer` run.
+/// Output and telemetry from an `optimize` run.
 #[derive(Debug, Clone)]
 pub struct OptResult {
     pub graph: Graph,
-    pub passes_run: usize,
     pub fixpoint_iters: usize,
-    pub fell_back: bool,
-    pub fallback_reason: Option<String>,
+    pub stop_reason: Option<String>,
 }
 
-/// Pluggable optimizer seam over a validated `semantic::Graph`.
-pub trait Optimizer: Send + Sync {
-    fn optimize(&self, graph: &Graph, math_mode: MathMode, budget: OptBudget) -> Result<OptResult>;
-}
-
-/// Runs the default optimizer (`DirectPassOptimizer`) over a validated `semantic::Graph`.
+/// Runs bounded DAG optimization passes over a validated `semantic::Graph`.
 pub fn optimize(graph: &Graph, math_mode: MathMode, budget: OptBudget) -> Result<OptResult> {
-    DirectPassOptimizer.optimize(graph, math_mode, budget)
+    let mut current_root = graph.validate()?;
+    let start = Instant::now();
+    let max_duration = Duration::from_millis(budget.max_compile_ms);
+    let mut current = graph.clone();
+    let mut fixpoint_iters = 0;
+
+    for iter in 0..budget.max_fixpoint_iters {
+        if start.elapsed() > max_duration {
+            return Ok(OptResult {
+                graph: current,
+                fixpoint_iters,
+                stop_reason: Some(format!(
+                    "compile budget ({} ms) exceeded before iter {iter}",
+                    budget.max_compile_ms
+                )),
+            });
+        }
+
+        let (next_graph, next_root, changed) =
+            rewrite::rewrite_pass(&current, current_root, math_mode);
+
+        fixpoint_iters += 1;
+        current = next_graph;
+        current_root = next_root;
+
+        if !changed {
+            break;
+        }
+    }
+
+    Ok(OptResult {
+        graph: current,
+        fixpoint_iters,
+        stop_reason: None,
+    })
 }
 
 #[cfg(test)]
@@ -55,10 +83,43 @@ mod tests {
     use crate::execute::{eval_reference, execute_compiled};
     use crate::ir::ast::{lit, raster, var};
     use crate::ir::semantic::{
-        DataType, GraphNode, GridSpec, Layout, MetadataBinding, RasterOp, ScalarMetadata,
+        DataType, GraphNode, GridSpec, Layout, MetadataBinding, RasterOp, ScalarMetadata, ScalarOp,
     };
     use crate::lower::lower;
     use crate::raster::{RasterBuffer, RuntimeValue};
+
+    fn test_grid() -> GridSpec {
+        GridSpec::new(Layout::RowMajor, DataType::F32, (2, 2))
+    }
+
+    fn count_maps(g: &Graph) -> usize {
+        g.nodes
+            .iter()
+            .filter(|n| matches!(n, GraphNode::Raster(RasterOp::Map { .. })))
+            .count()
+    }
+
+    fn count_muls(g: &Graph) -> usize {
+        g.nodes
+            .iter()
+            .filter(|n| matches!(n, GraphNode::Scalar(ScalarOp::Mul(_, _))))
+            .count()
+    }
+
+    fn assert_raster_eq_bits(a: &RasterBuffer, b: &RasterBuffer) {
+        assert_eq!(a.valid, b.valid);
+        assert_eq!(a.values.len(), b.values.len());
+        for (i, (&x, &y)) in a.values.iter().zip(b.values.iter()).enumerate() {
+            if x.is_nan() && y.is_nan() {
+                continue;
+            }
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "mismatch at cell {i}: lhs={x}, rhs={y}"
+            );
+        }
+    }
 
     #[test]
     fn fast_mode_eliminates_identity_map_and_preserves_dag_sharing() {
@@ -66,7 +127,7 @@ mod tests {
         let shared = &id_expr + &raster("bias");
         let expr = &shared * &shared;
 
-        let grid = GridSpec::new(Layout::RowMajor, DataType::F32, (2, 2));
+        let grid = test_grid();
         let bindings = HashMap::from([
             ("dem".to_string(), MetadataBinding::Grid(grid)),
             ("bias".to_string(), MetadataBinding::Grid(grid)),
@@ -75,15 +136,9 @@ mod tests {
 
         let strict_res = optimize(&graph, MathMode::Strict, OptBudget::default()).unwrap();
         let fast_res = optimize(&graph, MathMode::Fast, OptBudget::default()).unwrap();
-        assert!(!strict_res.fell_back);
-        assert!(!fast_res.fell_back);
+        assert!(strict_res.stop_reason.is_none());
+        assert!(fast_res.stop_reason.is_none());
 
-        let count_maps = |g: &Graph| {
-            g.nodes
-                .iter()
-                .filter(|n| matches!(n, GraphNode::Raster(RasterOp::Map { .. })))
-                .count()
-        };
         let strict_maps = count_maps(&strict_res.graph);
         let fast_maps = count_maps(&fast_res.graph);
         assert!(
@@ -113,6 +168,175 @@ mod tests {
     }
 
     #[test]
+    fn strict_mode_collapses_identity_map_and_preserves_dag_sharing() {
+        let grid = test_grid();
+        let mut graph = Graph::new();
+        let dem = graph.push_raster(RasterOp::Input {
+            name: "dem".to_string(),
+            grid,
+        });
+        let p0 = graph.push_scalar(ScalarOp::CellParam(0));
+        let id_map = graph.push_raster(RasterOp::Map {
+            inputs: vec![dem],
+            body: p0,
+            grid,
+        });
+        let bias = graph.push_raster(RasterOp::Input {
+            name: "bias".to_string(),
+            grid,
+        });
+        let p0_s = graph.push_scalar(ScalarOp::CellParam(0));
+        let p1_s = graph.push_scalar(ScalarOp::CellParam(1));
+        let add_body = graph.push_scalar(ScalarOp::Add(p0_s, p1_s));
+        let shared = graph.push_raster(RasterOp::Map {
+            inputs: vec![id_map, bias],
+            body: add_body,
+            grid,
+        });
+        let p0_sq = graph.push_scalar(ScalarOp::CellParam(0));
+        let sq_body = graph.push_scalar(ScalarOp::Mul(p0_sq, p0_sq));
+        let root = graph.push_raster(RasterOp::Map {
+            inputs: vec![shared],
+            body: sq_body,
+            grid,
+        });
+        graph.root = Some(root);
+
+        let res = optimize(&graph, MathMode::Strict, OptBudget::default()).unwrap();
+        assert!(res.stop_reason.is_none());
+        assert_eq!(count_maps(&res.graph), 2);
+    }
+
+    #[test]
+    fn gvn_deduplicates_identical_subgraphs_and_drops_unreachable_nodes() {
+        let mut graph = Graph::new();
+        let a = graph.push_scalar(ScalarOp::ScalarInput {
+            name: "a".to_string(),
+            dtype: DataType::F32,
+        });
+        let b = graph.push_scalar(ScalarOp::ScalarInput {
+            name: "b".to_string(),
+            dtype: DataType::F32,
+        });
+        let sum1 = graph.push_scalar(ScalarOp::Add(a, b));
+        let sum2 = graph.push_scalar(ScalarOp::Add(a, b));
+        let _dead = graph.push_scalar(ScalarOp::ConstF32(999.0));
+        let root = graph.push_scalar(ScalarOp::Mul(sum1, sum2));
+        graph.root = Some(root);
+
+        let res = optimize(&graph, MathMode::Strict, OptBudget::default()).unwrap();
+        assert!(res.stop_reason.is_none());
+        // Only a, b, Add(a, b), Mul(sum, sum) remain.
+        assert_eq!(res.graph.nodes.len(), 4);
+    }
+
+    #[test]
+    fn fast_only_identities_add_zero_and_mul_one() {
+        let grid = test_grid();
+        let expr = raster("dem") * lit(1.0) + lit(0.0);
+        let bindings = HashMap::from([("dem".to_string(), MetadataBinding::Grid(grid))]);
+        let graph = bind(&expr, &bindings);
+
+        let strict = optimize(&graph, MathMode::Strict, OptBudget::default()).unwrap();
+        let fast = optimize(&graph, MathMode::Fast, OptBudget::default()).unwrap();
+
+        assert_eq!(count_maps(&strict.graph), 2);
+        assert_eq!(count_maps(&fast.graph), 0);
+
+        let dem = RasterBuffer::from_vec(grid, vec![1.0, -2.5, 0.0, 4.0]).unwrap();
+        let inputs = HashMap::from([("dem".to_string(), RuntimeValue::from(&dem))]);
+        let ref_out = eval_reference(&graph, &inputs)
+            .unwrap()
+            .into_raster()
+            .unwrap();
+        let opt_out = eval_reference(&fast.graph, &inputs)
+            .unwrap()
+            .into_raster()
+            .unwrap();
+        assert_raster_eq_bits(&ref_out, &opt_out);
+    }
+
+    #[test]
+    fn fast_mode_blocks_mul_zero_on_unknown_nodata_nan_and_inf() {
+        // Scalar unknown input: Mul must be retained and match reference on NaN / Inf / -Inf.
+        let s_expr = var("a") * lit(0.0);
+        let s_bindings = HashMap::from([(
+            "a".to_string(),
+            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
+        )]);
+        let s_graph = bind(&s_expr, &s_bindings);
+        let s_fast = optimize(&s_graph, MathMode::Fast, OptBudget::default()).unwrap();
+        assert_eq!(count_muls(&s_fast.graph), 1);
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let inputs = HashMap::from([("a".to_string(), RuntimeValue::ScalarF32(bad))]);
+            let ref_out = eval_reference(&s_graph, &inputs)
+                .unwrap()
+                .into_scalar_f32()
+                .unwrap();
+            let opt_out = eval_reference(&s_fast.graph, &inputs)
+                .unwrap()
+                .into_scalar_f32()
+                .unwrap();
+            assert!(
+                ref_out.is_nan() && opt_out.is_nan(),
+                "expected NaN parity for {bad} * 0.0, got ref={ref_out}, opt={opt_out}"
+            );
+        }
+
+        // Raster input with NoData, NaN, and Inf: Mul must be retained.
+        let grid = test_grid();
+        let r_expr = raster("dem") * lit(0.0);
+        let r_bindings = HashMap::from([("dem".to_string(), MetadataBinding::Grid(grid))]);
+        let r_graph = bind(&r_expr, &r_bindings);
+        let r_fast = optimize(&r_graph, MathMode::Fast, OptBudget::default()).unwrap();
+        assert_eq!(count_muls(&r_fast.graph), 1);
+
+        let dem = RasterBuffer::with_valid(
+            grid,
+            vec![1.0, f32::NAN, f32::INFINITY, 42.0],
+            vec![1, 1, 1, 0],
+        )
+        .unwrap();
+        let r_inputs = HashMap::from([("dem".to_string(), RuntimeValue::from(&dem))]);
+        let ref_out = eval_reference(&r_graph, &r_inputs)
+            .unwrap()
+            .into_raster()
+            .unwrap();
+        let opt_out = eval_reference(&r_fast.graph, &r_inputs)
+            .unwrap()
+            .into_raster()
+            .unwrap();
+        assert_raster_eq_bits(&ref_out, &opt_out);
+
+        // Proven-finite, NoData-free constant expression SHOULD fold x * 0 -> 0.
+        let c_expr = (lit(2.0) + lit(3.0)) * lit(0.0);
+        let c_graph = bind(&c_expr, &HashMap::new());
+        let c_fast = optimize(&c_graph, MathMode::Fast, OptBudget::default()).unwrap();
+        assert_eq!(count_muls(&c_fast.graph), 0);
+        let root = c_fast.graph.get(c_fast.graph.root.unwrap()).unwrap();
+        assert!(matches!(root, GraphNode::Scalar(ScalarOp::ConstF32(0.0))));
+    }
+
+    #[test]
+    fn fast_mode_blocks_mul_zero_on_f32_overflow() {
+        let expr = (lit(f32::MAX) + lit(f32::MAX)) * lit(0.0);
+        let graph = bind(&expr, &HashMap::new());
+        let fast = optimize(&graph, MathMode::Fast, OptBudget::default()).unwrap();
+
+        assert_eq!(count_muls(&fast.graph), 1);
+        let ref_out = eval_reference(&graph, &HashMap::new())
+            .unwrap()
+            .into_scalar_f32()
+            .unwrap();
+        let opt_out = eval_reference(&fast.graph, &HashMap::new())
+            .unwrap()
+            .into_scalar_f32()
+            .unwrap();
+        assert!(ref_out.is_nan() && opt_out.is_nan());
+    }
+
+    #[test]
     fn budget_zero_iters_skips_optimization() {
         let expr = var("a") * lit(1.0) + lit(0.0);
         let bindings = HashMap::from([(
@@ -129,9 +353,37 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!res.fell_back);
-        assert!(res.fallback_reason.is_none());
-        assert_eq!(res.passes_run, 0);
+        assert!(res.stop_reason.is_none());
+        assert_eq!(res.fixpoint_iters, 0);
         assert_eq!(res.graph.nodes, graph.nodes);
+    }
+
+    #[test]
+    fn const_f32_gvn_distinguishes_signed_zero() {
+        let mut graph = Graph::new();
+        let pos = graph.push_scalar(ScalarOp::ConstF32(0.0));
+        let neg = graph.push_scalar(ScalarOp::ConstF32(-0.0));
+        let root = graph.push_scalar(ScalarOp::Add(pos, neg));
+        graph.root = Some(root);
+
+        let res = optimize(&graph, MathMode::Strict, OptBudget::default()).unwrap();
+        assert_eq!(res.graph.nodes.len(), 3);
+    }
+
+    #[test]
+    fn deep_shared_scalar_dag_rewrites_in_linear_time() {
+        let mut graph = Graph::new();
+        let mut cur = graph.push_scalar(ScalarOp::ScalarInput {
+            name: "a".to_string(),
+            dtype: DataType::F32,
+        });
+        for _ in 0..40 {
+            cur = graph.push_scalar(ScalarOp::Add(cur, cur));
+        }
+        graph.root = Some(cur);
+
+        let res = optimize(&graph, MathMode::Fast, OptBudget::default()).unwrap();
+        assert!(res.stop_reason.is_none());
+        assert_eq!(res.graph.nodes.len(), 41);
     }
 }
