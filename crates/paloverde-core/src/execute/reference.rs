@@ -11,7 +11,7 @@ use super::EvalResult;
 
 /// Pure-Rust reference interpreter over `semantic::Graph`.
 ///
-/// Serves as the ground-truth oracle for verifying `egglog` optimization and
+/// Serves as the ground-truth oracle for verifying DAG optimization and
 /// Cranelift JIT execution bit-for-bit (`to_bits()` + `valid` mask parity).
 pub fn eval_reference(
     graph: &Graph,
