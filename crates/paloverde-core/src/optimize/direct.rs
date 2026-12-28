@@ -8,47 +8,18 @@ use crate::ir::semantic::{
     DataType, Graph, GraphNode, GridSpec, MathMode, NodeId, RasterOp, ScalarOp,
 };
 
-/// Resource limits for `DirectPassOptimizer`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DirectBudget {
-    pub max_fixpoint_iters: usize,
-    pub max_compile_ms: u64,
-}
-
-impl Default for DirectBudget {
-    fn default() -> Self {
-        Self {
-            max_fixpoint_iters: 6,
-            max_compile_ms: 100,
-        }
-    }
-}
-
-/// Output and telemetry from `DirectPassOptimizer`.
-#[derive(Debug, Clone)]
-pub(crate) struct DirectOptResult {
-    pub graph: Graph,
-    pub passes_run: usize,
-    pub fixpoint_iters: usize,
-    pub fell_back: bool,
-    pub fallback_reason: Option<String>,
-}
+use super::{OptBudget, OptResult, Optimizer};
 
 /// Direct hash-consed DAG optimizer with guarded `MathMode::Fast` rewrites.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DirectPassOptimizer;
 
-impl DirectPassOptimizer {
-    pub(crate) fn run(
-        &self,
-        graph: &Graph,
-        math_mode: MathMode,
-        budget: DirectBudget,
-    ) -> Result<DirectOptResult> {
+impl Optimizer for DirectPassOptimizer {
+    fn optimize(&self, graph: &Graph, math_mode: MathMode, budget: OptBudget) -> Result<OptResult> {
         let root = graph.validate()?;
 
         if budget.max_fixpoint_iters == 0 {
-            return Ok(DirectOptResult {
+            return Ok(OptResult {
                 graph: graph.clone(),
                 passes_run: 0,
                 fixpoint_iters: 0,
@@ -65,7 +36,7 @@ impl DirectPassOptimizer {
 
         for iter in 0..budget.max_fixpoint_iters {
             if start.elapsed().as_millis() as u64 > budget.max_compile_ms {
-                return Ok(DirectOptResult {
+                return Ok(OptResult {
                     graph: graph.clone(),
                     passes_run,
                     fixpoint_iters,
@@ -93,9 +64,8 @@ impl DirectPassOptimizer {
             current_root = next_root;
         }
 
-        // Always end with a single reachable-only copy? `rewrite_pass` already
-        // traverses from `current_root`, so unreachable nodes are dropped (DCE).
-        Ok(DirectOptResult {
+        // `rewrite_pass` traverses from `current_root`, so unreachable nodes are dropped (DCE).
+        Ok(OptResult {
             graph: current,
             passes_run,
             fixpoint_iters,
@@ -612,7 +582,7 @@ mod tests {
         graph.root = Some(root);
 
         let res = DirectPassOptimizer
-            .run(&graph, MathMode::Strict, DirectBudget::default())
+            .optimize(&graph, MathMode::Strict, OptBudget::default())
             .unwrap();
         assert!(!res.fell_back);
         assert_eq!(count_maps(&res.graph), 2);
@@ -636,7 +606,7 @@ mod tests {
         graph.root = Some(root);
 
         let res = DirectPassOptimizer
-            .run(&graph, MathMode::Strict, DirectBudget::default())
+            .optimize(&graph, MathMode::Strict, OptBudget::default())
             .unwrap();
         assert!(!res.fell_back);
         // Only a, b, Add(a, b), Mul(sum, sum) remain.
@@ -651,10 +621,10 @@ mod tests {
         let graph = bind(&expr, &bindings);
 
         let strict = DirectPassOptimizer
-            .run(&graph, MathMode::Strict, DirectBudget::default())
+            .optimize(&graph, MathMode::Strict, OptBudget::default())
             .unwrap();
         let fast = DirectPassOptimizer
-            .run(&graph, MathMode::Fast, DirectBudget::default())
+            .optimize(&graph, MathMode::Fast, OptBudget::default())
             .unwrap();
 
         assert_eq!(count_maps(&strict.graph), 2);
@@ -683,7 +653,7 @@ mod tests {
         )]);
         let s_graph = bind(&s_expr, &s_bindings);
         let s_fast = DirectPassOptimizer
-            .run(&s_graph, MathMode::Fast, DirectBudget::default())
+            .optimize(&s_graph, MathMode::Fast, OptBudget::default())
             .unwrap();
         assert_eq!(count_muls(&s_fast.graph), 1);
 
@@ -709,7 +679,7 @@ mod tests {
         let r_bindings = HashMap::from([("dem".to_string(), MetadataBinding::Grid(grid))]);
         let r_graph = bind(&r_expr, &r_bindings);
         let r_fast = DirectPassOptimizer
-            .run(&r_graph, MathMode::Fast, DirectBudget::default())
+            .optimize(&r_graph, MathMode::Fast, OptBudget::default())
             .unwrap();
         assert_eq!(count_muls(&r_fast.graph), 1);
 
@@ -734,7 +704,7 @@ mod tests {
         let c_expr = (lit(2.0) + lit(3.0)) * lit(0.0);
         let c_graph = bind(&c_expr, &HashMap::new());
         let c_fast = DirectPassOptimizer
-            .run(&c_graph, MathMode::Fast, DirectBudget::default())
+            .optimize(&c_graph, MathMode::Fast, OptBudget::default())
             .unwrap();
         assert_eq!(count_muls(&c_fast.graph), 0);
         let root = c_fast.graph.get(c_fast.graph.root.unwrap()).unwrap();
@@ -750,10 +720,10 @@ mod tests {
         )]);
         let graph = bind(&expr, &bindings);
         let res = DirectPassOptimizer
-            .run(
+            .optimize(
                 &graph,
                 MathMode::Fast,
-                DirectBudget {
+                OptBudget {
                     max_fixpoint_iters: 0,
                     max_compile_ms: 100,
                 },
@@ -775,7 +745,7 @@ mod tests {
         graph.root = Some(root);
 
         let res = DirectPassOptimizer
-            .run(&graph, MathMode::Strict, DirectBudget::default())
+            .optimize(&graph, MathMode::Strict, OptBudget::default())
             .unwrap();
         assert_eq!(res.graph.nodes.len(), 3);
     }
