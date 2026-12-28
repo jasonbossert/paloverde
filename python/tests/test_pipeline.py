@@ -55,20 +55,20 @@ def test_data_bound_compute_respects_config_math_mode_and_public_surface() -> No
         "ir",
     }
 
-    arr = np.array([[np.nan, 2.0], [3.0, 4.0]], dtype=np.float32)
-    expr = pv.from_numpy(arr) * 0.0
+    arr = np.array([[-0.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    expr = pv.from_numpy(arr) + 0.0
 
     with pv.config(math_mode=pv.MathMode.Strict):
         strict_vals = expr.compute().to_numpy()
     with pv.config(math_mode=pv.MathMode.Fast):
         fast_vals = expr.compute().to_numpy()
 
-    assert np.isnan(strict_vals[0, 0])
-    assert fast_vals[0, 0] == 0.0
+    assert strict_vals[0, 0] == 0.0 and not np.signbit(strict_vals[0, 0])
+    assert fast_vals[0, 0] == 0.0 and np.signbit(fast_vals[0, 0])
     np.testing.assert_array_equal(
-        strict_vals[1], np.array([0.0, 0.0], dtype=np.float32)
+        strict_vals[1], np.array([3.0, 4.0], dtype=np.float32)
     )
-    np.testing.assert_array_equal(fast_vals[1], np.array([0.0, 0.0], dtype=np.float32))
+    np.testing.assert_array_equal(fast_vals[1], np.array([3.0, 4.0], dtype=np.float32))
 
 
 def test_e2e_raster_pipeline_with_masks_and_polymorphic_shapes() -> None:

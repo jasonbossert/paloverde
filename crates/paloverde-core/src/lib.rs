@@ -4,7 +4,7 @@
 //! ```text
 //! ir::ast::Expr
 //!   ──▶ bind::bind()              ──▶ ir::semantic::Graph        (bound & deferred-validated)
-//!   ──▶ optimize::optimize()      ──▶ ir::semantic::Graph        (bounded egglog rewrites)
+//!   ──▶ optimize::optimize()      ──▶ ir::semantic::Graph        (direct DAG optimization passes)
 //!   ──▶ lower::lower()            ──▶ ir::physical::PhysicalPlan (fused SSA segments)
 //!   ──▶ compile::compile_plan()   ──▶ compile::CompiledPlan      (native JIT code)
 //!   ──▶ execute::execute_compiled() / eval_reference() ──▶ execute::EvalResult

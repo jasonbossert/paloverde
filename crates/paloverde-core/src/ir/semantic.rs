@@ -16,6 +16,12 @@ pub enum DataType {
     F32,
 }
 
+impl DataType {
+    pub fn is_float(self) -> bool {
+        matches!(self, DataType::F32)
+    }
+}
+
 /// Controls whether algebraic rewrites may assume fast-math identities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MathMode {

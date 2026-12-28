@@ -54,9 +54,6 @@ pub enum PaloverdeError {
     #[error("lowering error: {0}")]
     Lowering(String),
 
-    #[error("optimization error: {0}")]
-    Optimize(String),
-
     #[error("compilation error: {0}")]
     Compile(String),
 

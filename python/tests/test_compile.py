@@ -54,29 +54,30 @@ def test_compile_reuses_plan_across_shapes() -> None:
 
 def test_compile_math_mode_cache_isolation_and_override() -> None:
     @pv.compile
-    def times_zero(x: pv.Raster) -> pv.Raster:
-        return x * 0.0
+    def plus_zero(x: pv.Raster) -> pv.Raster:
+        return x + 0.0
 
-    x = pv.from_numpy(np.array([[np.nan, 2.0]], dtype=np.float32))
+    x = pv.from_numpy(np.array([[-0.0, 2.0]], dtype=np.float32))
 
-    strict_out = times_zero(x).to_numpy()
-    assert np.isnan(strict_out[0, 0])
-    assert strict_out[0, 1] == 0.0
-    assert times_zero.cache_size == 1
+    # Strict preserves (-0.0) + 0.0 -> +0.0; Fast folds x + 0.0 -> x (-0.0).
+    strict_out = plus_zero(x).to_numpy()
+    assert strict_out[0, 0] == 0.0 and not np.signbit(strict_out[0, 0])
+    assert strict_out[0, 1] == 2.0
+    assert plus_zero.cache_size == 1
 
     with pv.config(math_mode=pv.MathMode.Fast):
-        fast_out = times_zero(x).to_numpy()
-    assert fast_out[0, 0] == 0.0
-    assert fast_out[0, 1] == 0.0
-    assert times_zero.cache_size == 2
+        fast_out = plus_zero(x).to_numpy()
+    assert fast_out[0, 0] == 0.0 and np.signbit(fast_out[0, 0])
+    assert fast_out[0, 1] == 2.0
+    assert plus_zero.cache_size == 2
 
     @pv.compile(math_mode=pv.MathMode.Fast)
     def always_fast(r: pv.Raster) -> pv.Raster:
-        return r * 0.0
+        return r + 0.0
 
     with pv.config(math_mode=pv.MathMode.Strict):
         override_out = always_fast(x).to_numpy()
-    assert override_out[0, 0] == 0.0
+    assert override_out[0, 0] == 0.0 and np.signbit(override_out[0, 0])
     assert always_fast.cache_size == 1
 
 
@@ -181,21 +182,23 @@ def test_compile_numpy_scalars_kwargs_static_args_and_exec_config() -> None:
 
 def test_compile_method_decorator_and_scalar_math_mode_override() -> None:
     class Model:
-        def __init__(self, bias: float) -> None:
-            self.bias = bias
+        def __init__(self, gain: float) -> None:
+            self.gain = gain
 
         @pv.compile(math_mode=pv.MathMode.Fast)
         def run(self, x: pv.Raster, scale: pv.Scalar) -> pv.Raster:
-            return x * scale + self.bias
+            return x * scale * self.gain
 
-    model = Model(bias=1.5)
+    model = Model(gain=1.5)
     x = pv.from_numpy(np.array([[2.0, 4.0]], dtype=np.float32))
-    nan_zero = pv.Scalar.constant(float("nan")) * 0.0
+    signed_zero = pv.Scalar.constant(-0.0) + 0.0
 
-    # Even under Strict context, @pv.compile(math_mode=Fast) evaluates Scalar in Fast mode.
+    # Even under Strict context, @pv.compile(math_mode=Fast) evaluates Scalar in Fast mode:
+    # (-0.0) + 0.0 folds to -0.0, so x * (-0.0) * 1.5 preserves negative zero.
     with pv.config(math_mode=pv.MathMode.Strict):
-        out = model.run(x, nan_zero)
-    np.testing.assert_allclose(out.to_numpy(), [[1.5, 1.5]])
+        out = model.run(x, signed_zero).to_numpy()
+    np.testing.assert_array_equal(out, np.array([[0.0, 0.0]], dtype=np.float32))
+    assert np.all(np.signbit(out))
     assert Model.run.cache_size == 1
 
 
@@ -278,17 +281,17 @@ def test_compile_identity_and_zero_sized_shapes() -> None:
 
 def test_compile_concurrent_threads_and_config_isolation() -> None:
     @pv.compile
-    def times_zero(x: pv.Raster) -> pv.Raster:
-        return x * 0.0
+    def plus_zero(x: pv.Raster) -> pv.Raster:
+        return x + 0.0
 
-    x = pv.from_numpy(np.array([[np.nan, 2.0]], dtype=np.float32))
+    x = pv.from_numpy(np.array([[-0.0, 2.0]], dtype=np.float32))
     barrier = threading.Barrier(2)
     results: dict[str, np.ndarray] = {}
 
     def worker(name: str, mode: pv.MathMode) -> None:
         with pv.config(math_mode=mode):
             barrier.wait()
-            results[name] = times_zero(x).to_numpy()
+            results[name] = plus_zero(x).to_numpy()
 
     t1 = threading.Thread(target=worker, args=("strict", pv.MathMode.Strict))
     t2 = threading.Thread(target=worker, args=("fast", pv.MathMode.Fast))
@@ -297,6 +300,6 @@ def test_compile_concurrent_threads_and_config_isolation() -> None:
     t1.join()
     t2.join()
 
-    assert np.isnan(results["strict"][0, 0])
-    assert results["fast"][0, 0] == 0.0
-    assert times_zero.cache_size == 2
+    assert results["strict"][0, 0] == 0.0 and not np.signbit(results["strict"][0, 0])
+    assert results["fast"][0, 0] == 0.0 and np.signbit(results["fast"][0, 0])
+    assert plus_zero.cache_size == 2

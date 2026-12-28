@@ -23,9 +23,9 @@ pub fn lit(value: f32) -> Expr {
 
 /// Cheaply cloneable handle to a lazy expression DAG node.
 ///
-/// Using `Rc<ExprKind>` preserves DAG sharing when an expression is reused
-/// (e.g. `let x = a + b; x.clone() * x`), so downstream binding and `egglog`
-/// lowering can emit `(let ...)` bindings rather than duplicating subtrees.
+/// Using `Arc<ExprNode>` preserves DAG sharing when an expression is reused
+/// (e.g. `let x = a + b; x.clone() * x`), so downstream binding and optimization
+/// can deduplicate shared subexpressions rather than duplicating subtrees.
 #[derive(Debug, Clone)]
 struct ExprNode {
     kind: ExprKind,
