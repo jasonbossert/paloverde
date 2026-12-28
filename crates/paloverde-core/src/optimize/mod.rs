@@ -1,6 +1,5 @@
-//! Stage 2 (optional): `ir::semantic::Graph` ──▶ `ir::semantic::Graph`.
-//! Runs bounded `egglog` rewrites (algebraic identities in `MathMode::Fast`) and falls back on budget.
-
+#[allow(dead_code)]
+mod direct;
 mod egglog_emit;
 mod egglog_extract;
 
