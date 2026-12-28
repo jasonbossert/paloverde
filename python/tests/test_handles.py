@@ -21,13 +21,23 @@ def test_scalar_constant_arithmetic_and_item() -> None:
     assert expr.dtype == "float32"
     assert expr.item() == 28.0
 
-    # Scalar.item() respects active pv.config(math_mode=...).
-    nan_zero = pv.Scalar.constant(float("nan")) * 0.0
+    # Scalar.item() respects active pv.config(math_mode=...):
+    # Strict evaluates (-0.0) + 0.0 -> +0.0; Fast folds x + 0.0 -> x (-0.0).
+    signed_zero = pv.Scalar.constant(-0.0) + 0.0
     with pv.config(math_mode=pv.MathMode.Strict):
-        strict_val = nan_zero.item()
-        assert strict_val is not None and math.isnan(strict_val)
+        strict_val = signed_zero.item()
+        assert (
+            strict_val is not None
+            and strict_val == 0.0
+            and math.copysign(1.0, strict_val) == 1.0
+        )
     with pv.config(math_mode=pv.MathMode.Fast):
-        assert nan_zero.item() == 0.0
+        fast_val = signed_zero.item()
+        assert (
+            fast_val is not None
+            and fast_val == 0.0
+            and math.copysign(1.0, fast_val) == -1.0
+        )
 
     with pytest.raises(TypeError, match="unsupported operand type"):
         _ = s + "bad"  # ty: ignore[unsupported-operator]
