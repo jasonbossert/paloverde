@@ -25,11 +25,13 @@ shared = dem * 2.0 + bias
 out = (shared * shared).compute()
 values, valid_mask = out.to_numpy_parts()
 
+
 # Shape-polymorphic reusable compilation:
 @pv.compile
 def pipeline(dem, bias, scale):
     s = dem * scale + bias
     return s * s
+
 
 res = pipeline(dem, bias, 2.0).compute()
 ```

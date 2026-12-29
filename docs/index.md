@@ -32,8 +32,9 @@ def pipeline(dem, bias, scale):
     s = dem * scale + bias
     return s * s
 
-out1 = pipeline(dem, bias, 2.0).compute()   # Compiles once
-out2 = pipeline(dem2, bias2, 2.0).compute() # Reuses cached plan on a different shape
+
+out1 = pipeline(dem, bias, 2.0).compute()  # Compiles once
+out2 = pipeline(dem2, bias2, 2.0).compute()  # Reuses cached plan on a different shape
 ```
 
 ## Installation
