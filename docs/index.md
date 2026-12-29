@@ -24,6 +24,18 @@ out = expr.compute()
 values, out_mask = out.to_numpy_parts()
 ```
 
+### Reusable Compilation (`@pv.compile`)
+
+```python
+@pv.compile
+def pipeline(dem, bias, scale):
+    s = dem * scale + bias
+    return s * s
+
+out1 = pipeline(dem, bias, 2.0).compute()   # Compiles once
+out2 = pipeline(dem2, bias2, 2.0).compute() # Reuses cached plan on a different shape
+```
+
 ## Installation
 
 ### Python

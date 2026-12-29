@@ -11,6 +11,29 @@
 - **Fast Core**: Pure Rust implementation (`paloverde-core`).
 - **Typed Python API**: Full `.pyi` type stubs included out of the box.
 
+## Quick Example (Python)
+
+```python
+import numpy as np
+import paloverde as pv
+
+dem = pv.from_numpy(np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32), name="dem")
+bias = pv.from_numpy(np.array([[0.5, 1.0], [2.0, -1.0]], dtype=np.float32), name="bias")
+
+# Immediate data-bound execution:
+shared = dem * 2.0 + bias
+out = (shared * shared).compute()
+values, valid_mask = out.to_numpy_parts()
+
+# Shape-polymorphic reusable compilation:
+@pv.compile
+def pipeline(dem, bias, scale):
+    s = dem * scale + bias
+    return s * s
+
+res = pipeline(dem, bias, 2.0).compute()
+```
+
 ---
 
 ## Installation
