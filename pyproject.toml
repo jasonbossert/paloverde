@@ -3,8 +3,8 @@ name = "paloverde"
 dynamic = ["version"]
 description = "A JIT-compiling geospatial processing engine."
 readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE"]
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 authors = [{ name = "Jason Bossert" }]
 requires-python = ">=3.10"
 keywords = ["geospatial", "gis", "jit", "raster"]
