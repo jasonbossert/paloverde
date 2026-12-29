@@ -27,13 +27,22 @@ values, out_mask = out.to_numpy_parts()
 ### Reusable Compilation (`@pv.compile`)
 
 ```python
+import numpy as np
+import paloverde as pv
+
+
 @pv.compile
 def pipeline(dem, bias, scale):
     s = dem * scale + bias
     return s * s
 
 
-out1 = pipeline(dem, bias, 2.0).compute()  # Compiles once
+dem1 = pv.from_numpy(np.ones((2, 2), dtype=np.float32), name="dem")
+bias1 = pv.from_numpy(np.zeros((2, 2), dtype=np.float32), name="bias")
+out1 = pipeline(dem1, bias1, 2.0).compute()  # Compiles once
+
+dem2 = pv.from_numpy(np.ones((3, 3), dtype=np.float32), name="dem")
+bias2 = pv.from_numpy(np.zeros((3, 3), dtype=np.float32), name="bias")
 out2 = pipeline(dem2, bias2, 2.0).compute()  # Reuses cached plan on a different shape
 ```
 
