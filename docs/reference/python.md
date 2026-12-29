@@ -4,10 +4,11 @@
     options:
       show_submodules: false
       members:
-        - CompiledPlan
-        - Expr
         - MathMode
+        - Raster
+        - Scalar
         - compile
-        - lit
-        - raster
-        - var
+        - config
+        - exec_config
+        - from_numpy
+        - ir
