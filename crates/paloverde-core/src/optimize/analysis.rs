@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::ir::BinOp;
 use crate::ir::semantic::{DataType, Graph, GraphNode, NodeId, RasterOp, ScalarOp};
 
 /// Closed interval known to stay finite when evaluated in `f32`.
@@ -103,12 +104,12 @@ pub(crate) fn compute_meta(graph: &Graph) -> Vec<NodeMeta> {
     for node in &graph.nodes {
         let m = match node {
             GraphNode::Scalar(ScalarOp::ConstF32(v)) => NodeMeta::const_f32(*v),
-            GraphNode::Scalar(ScalarOp::ScalarInput { dtype, .. }) => NodeMeta::unknown(*dtype),
+            GraphNode::Scalar(ScalarOp::Input { dtype, .. }) => NodeMeta::unknown(*dtype),
             GraphNode::Scalar(ScalarOp::CellParam(_)) => NodeMeta::unknown(DataType::F32),
-            GraphNode::Scalar(ScalarOp::Add(l, r)) => {
+            GraphNode::Scalar(ScalarOp::Binary(BinOp::Add, l, r)) => {
                 lookup(&meta, *l, DataType::F32).add(lookup(&meta, *r, DataType::F32))
             }
-            GraphNode::Scalar(ScalarOp::Mul(l, r)) => {
+            GraphNode::Scalar(ScalarOp::Binary(BinOp::Mul, l, r)) => {
                 lookup(&meta, *l, DataType::F32).mul(lookup(&meta, *r, DataType::F32))
             }
             GraphNode::Raster(RasterOp::Input { grid, .. }) => NodeMeta::unknown(grid.data_type),
@@ -150,18 +151,18 @@ fn eval_map_body_meta(
 
     let result = match graph.get(id) {
         Some(GraphNode::Scalar(ScalarOp::ConstF32(v))) => NodeMeta::const_f32(*v),
-        Some(GraphNode::Scalar(ScalarOp::ScalarInput { dtype, .. })) => NodeMeta::unknown(*dtype),
+        Some(GraphNode::Scalar(ScalarOp::Input { dtype, .. })) => NodeMeta::unknown(*dtype),
         Some(GraphNode::Scalar(ScalarOp::CellParam(idx))) => map_inputs
             .get(*idx)
             .and_then(|in_id| graph_meta.get(in_id.0))
             .copied()
             .unwrap_or_else(|| NodeMeta::unknown(fallback_dt)),
-        Some(GraphNode::Scalar(ScalarOp::Add(l, r))) => {
+        Some(GraphNode::Scalar(ScalarOp::Binary(BinOp::Add, l, r))) => {
             let lm = eval_map_body_meta(graph, *l, map_inputs, graph_meta, fallback_dt, memo);
             let rm = eval_map_body_meta(graph, *r, map_inputs, graph_meta, fallback_dt, memo);
             lm.add(rm)
         }
-        Some(GraphNode::Scalar(ScalarOp::Mul(l, r))) => {
+        Some(GraphNode::Scalar(ScalarOp::Binary(BinOp::Mul, l, r))) => {
             let lm = eval_map_body_meta(graph, *l, map_inputs, graph_meta, fallback_dt, memo);
             let rm = eval_map_body_meta(graph, *r, map_inputs, graph_meta, fallback_dt, memo);
             lm.mul(rm)

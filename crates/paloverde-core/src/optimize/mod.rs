@@ -107,6 +107,7 @@ mod tests {
     use crate::bind::bind;
     use crate::compile::compile_plan;
     use crate::execute::{eval_reference, execute_compiled};
+    use crate::ir::BinOp;
     use crate::ir::ast::{lit, raster, var};
     use crate::ir::semantic::{
         DataType, GraphNode, GridSpec, Layout, MetadataBinding, RasterOp, ScalarMetadata, ScalarOp,
@@ -128,7 +129,7 @@ mod tests {
     fn count_muls(g: &Graph) -> usize {
         g.nodes
             .iter()
-            .filter(|n| matches!(n, GraphNode::Scalar(ScalarOp::Mul(_, _))))
+            .filter(|n| matches!(n, GraphNode::Scalar(ScalarOp::Binary(BinOp::Mul, _, _))))
             .count()
     }
 
@@ -213,14 +214,14 @@ mod tests {
         });
         let p0_s = graph.push_scalar(ScalarOp::CellParam(0));
         let p1_s = graph.push_scalar(ScalarOp::CellParam(1));
-        let add_body = graph.push_scalar(ScalarOp::Add(p0_s, p1_s));
+        let add_body = graph.push_scalar(ScalarOp::Binary(BinOp::Add, p0_s, p1_s));
         let shared = graph.push_raster(RasterOp::Map {
             inputs: vec![id_map, bias],
             body: add_body,
             grid,
         });
         let p0_sq = graph.push_scalar(ScalarOp::CellParam(0));
-        let sq_body = graph.push_scalar(ScalarOp::Mul(p0_sq, p0_sq));
+        let sq_body = graph.push_scalar(ScalarOp::Binary(BinOp::Mul, p0_sq, p0_sq));
         let root = graph.push_raster(RasterOp::Map {
             inputs: vec![shared],
             body: sq_body,
@@ -236,18 +237,18 @@ mod tests {
     #[test]
     fn gvn_deduplicates_identical_subgraphs_and_drops_unreachable_nodes() {
         let mut graph = Graph::new();
-        let a = graph.push_scalar(ScalarOp::ScalarInput {
+        let a = graph.push_scalar(ScalarOp::Input {
             name: "a".to_string(),
             dtype: DataType::F32,
         });
-        let b = graph.push_scalar(ScalarOp::ScalarInput {
+        let b = graph.push_scalar(ScalarOp::Input {
             name: "b".to_string(),
             dtype: DataType::F32,
         });
-        let sum1 = graph.push_scalar(ScalarOp::Add(a, b));
-        let sum2 = graph.push_scalar(ScalarOp::Add(a, b));
+        let sum1 = graph.push_scalar(ScalarOp::Binary(BinOp::Add, a, b));
+        let sum2 = graph.push_scalar(ScalarOp::Binary(BinOp::Add, a, b));
         let _dead = graph.push_scalar(ScalarOp::ConstF32(999.0));
-        let root = graph.push_scalar(ScalarOp::Mul(sum1, sum2));
+        let root = graph.push_scalar(ScalarOp::Binary(BinOp::Mul, sum1, sum2));
         graph.root = Some(root);
 
         let res = optimize(&graph, MathMode::Strict, OptBudget::default()).unwrap();
@@ -389,7 +390,7 @@ mod tests {
         let mut graph = Graph::new();
         let pos = graph.push_scalar(ScalarOp::ConstF32(0.0));
         let neg = graph.push_scalar(ScalarOp::ConstF32(-0.0));
-        let root = graph.push_scalar(ScalarOp::Add(pos, neg));
+        let root = graph.push_scalar(ScalarOp::Binary(BinOp::Add, pos, neg));
         graph.root = Some(root);
 
         let res = optimize(&graph, MathMode::Strict, OptBudget::default()).unwrap();
@@ -399,12 +400,12 @@ mod tests {
     #[test]
     fn deep_shared_scalar_dag_rewrites_in_linear_time() {
         let mut graph = Graph::new();
-        let mut cur = graph.push_scalar(ScalarOp::ScalarInput {
+        let mut cur = graph.push_scalar(ScalarOp::Input {
             name: "a".to_string(),
             dtype: DataType::F32,
         });
         for _ in 0..40 {
-            cur = graph.push_scalar(ScalarOp::Add(cur, cur));
+            cur = graph.push_scalar(ScalarOp::Binary(BinOp::Add, cur, cur));
         }
         graph.root = Some(cur);
 

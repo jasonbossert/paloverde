@@ -16,6 +16,7 @@ use crate::{
     },
     execute::{EvalResult, eval_reference, execute_compiled},
     ir::{
+        BinOp,
         ast::{CompiledCall, Expr, ExprKind},
         physical::{BufferRole, OutputTarget},
         semantic::{DataType, GraphNode, GridSpec, Layout, MathMode},
@@ -792,8 +793,16 @@ macro_rules! impl_all_binops {
     };
 }
 
-impl_all_binops!(Add, add, |a, b| Expr::new(ExprKind::Add(a, b)));
-impl_all_binops!(Mul, mul, |a, b| Expr::new(ExprKind::Mul(a, b)));
+impl_all_binops!(Add, add, |a, b| Expr::new(ExprKind::Binary(
+    BinOp::Add,
+    a,
+    b
+)));
+impl_all_binops!(Mul, mul, |a, b| Expr::new(ExprKind::Binary(
+    BinOp::Mul,
+    a,
+    b
+)));
 
 // Distinguishes between a concrete, bound Raster and a symbolic tracing raster, where the //
 // size is unkown
@@ -842,13 +851,13 @@ fn has_symbolic_leaf(expr: &Expr) -> bool {
     let mut visited = std::collections::HashSet::new();
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
-        if !visited.insert(cur.source_id()) {
+        if !visited.insert(cur.ptr_id()) {
             continue;
         }
         match cur.kind() {
             ExprKind::Var(_) | ExprKind::Raster(_) => return true,
             ExprKind::ConstF32(_) | ExprKind::BoundRaster(_) | ExprKind::CompiledCall(_) => {}
-            ExprKind::Add(lhs, rhs) | ExprKind::Mul(lhs, rhs) => {
+            ExprKind::Binary(_, lhs, rhs) => {
                 stack.push(lhs);
                 stack.push(rhs);
             }

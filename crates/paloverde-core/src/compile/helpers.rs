@@ -10,6 +10,7 @@ use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 
 use crate::error::{PaloverdeError, Result};
+use crate::ir::BinOp;
 use crate::ir::physical::KernelOp;
 
 use super::BufferDesc;
@@ -188,31 +189,21 @@ impl<'a> KernelCx<'a> {
                     ))
                 })?,
                 KernelOp::LoadCell(k) => load_cell(self, *k)?,
-                KernelOp::Add(l, r) => {
+                KernelOp::Binary(op, l, r) => {
                     let lv = *ssa.get(*l).ok_or_else(|| {
                         PaloverdeError::Compile(format!(
-                            "KernelOp::Add lhs {l} out of bounds at op {op_idx}"
+                            "KernelOp::Binary({op:?}) lhs {l} out of bounds at op {op_idx}"
                         ))
                     })?;
                     let rv = *ssa.get(*r).ok_or_else(|| {
                         PaloverdeError::Compile(format!(
-                            "KernelOp::Add rhs {r} out of bounds at op {op_idx}"
+                            "KernelOp::Binary({op:?}) rhs {r} out of bounds at op {op_idx}"
                         ))
                     })?;
-                    self.bcx.ins().fadd(lv, rv)
-                }
-                KernelOp::Mul(l, r) => {
-                    let lv = *ssa.get(*l).ok_or_else(|| {
-                        PaloverdeError::Compile(format!(
-                            "KernelOp::Mul lhs {l} out of bounds at op {op_idx}"
-                        ))
-                    })?;
-                    let rv = *ssa.get(*r).ok_or_else(|| {
-                        PaloverdeError::Compile(format!(
-                            "KernelOp::Mul rhs {r} out of bounds at op {op_idx}"
-                        ))
-                    })?;
-                    self.bcx.ins().fmul(lv, rv)
+                    match op {
+                        BinOp::Add => self.bcx.ins().fadd(lv, rv),
+                        BinOp::Mul => self.bcx.ins().fmul(lv, rv),
+                    }
                 }
             };
             ssa.push(val);

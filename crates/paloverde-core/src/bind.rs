@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{SourceSpan, ValidationError, ValidationErrorKind};
+use crate::ir::BinOp;
 use crate::ir::ast::{CompiledCall, Expr, ExprKind};
 use crate::ir::semantic::{
     Graph, GraphNode, GridSpec, MetadataBinding, NodeId, RasterOp, ScalarOp,
@@ -34,12 +35,6 @@ pub fn bind_with_sources(
     let root = binder.bind_expr(expr);
     binder.graph.root = Some(root);
     (binder.graph, binder.bound_sources)
-}
-
-#[derive(Debug, Clone, Copy)]
-enum BinOp {
-    Add,
-    Mul,
 }
 
 struct Binder<'a> {
@@ -80,7 +75,7 @@ impl<'a> Binder<'a> {
 
 impl<'a> Binder<'a> {
     fn bind_expr(&mut self, expr: &Expr) -> NodeId {
-        let key = expr.source_id();
+        let key = expr.ptr_id();
         if let Some(&id) = self.memo.get(&key) {
             return id;
         }
@@ -91,8 +86,7 @@ impl<'a> Binder<'a> {
             ExprKind::Raster(name) => self.bind_symbolic_raster(name, expr.span()),
             ExprKind::BoundRaster(data_source) => self.bind_bound_raster(data_source),
             ExprKind::CompiledCall(call) => self.bind_compiled_call(call),
-            ExprKind::Add(lhs, rhs) => self.bind_binop(BinOp::Add, lhs, rhs, expr.span()),
-            ExprKind::Mul(lhs, rhs) => self.bind_binop(BinOp::Mul, lhs, rhs, expr.span()),
+            ExprKind::Binary(op, lhs, rhs) => self.bind_binop(*op, lhs, rhs, expr.span()),
         };
 
         self.memo.insert(key, id);
@@ -111,7 +105,7 @@ impl<'a> Binder<'a> {
         }
         match self.bindings.get(name) {
             Some(MetadataBinding::Scalar(meta)) => {
-                let id = self.graph.push_scalar(ScalarOp::ScalarInput {
+                let id = self.graph.push_scalar(ScalarOp::Input {
                     name: name.to_string(),
                     dtype: meta.data_type,
                 });
@@ -257,10 +251,7 @@ impl<'a> Binder<'a> {
     }
 
     fn push_scalar_binop(&mut self, op: BinOp, lhs: NodeId, rhs: NodeId) -> NodeId {
-        match op {
-            BinOp::Add => self.graph.push_scalar(ScalarOp::Add(lhs, rhs)),
-            BinOp::Mul => self.graph.push_scalar(ScalarOp::Mul(lhs, rhs)),
-        }
+        self.graph.push_scalar(ScalarOp::Binary(op, lhs, rhs))
     }
 }
 

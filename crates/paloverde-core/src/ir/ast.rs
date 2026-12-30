@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::compile::CompiledPlan;
 use crate::error::SourceSpan;
 use crate::handle::Raster;
+use crate::ir::BinOp;
 use crate::ir::semantic::GridSpec;
 use crate::raster::DataSource;
 
@@ -55,8 +56,7 @@ pub enum ExprKind {
     Raster(String),
     BoundRaster(DataSource),
     CompiledCall(Arc<CompiledCall>),
-    Add(Expr, Expr),
-    Mul(Expr, Expr),
+    Binary(BinOp, Expr, Expr),
 }
 
 impl Expr {
@@ -92,7 +92,7 @@ impl Expr {
     }
 
     /// Stable pointer identity for DAG deduplication during binding.
-    pub fn source_id(&self) -> usize {
+    pub fn ptr_id(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
 }
@@ -100,27 +100,27 @@ impl Expr {
 impl Add for Expr {
     type Output = Expr;
     fn add(self, rhs: Expr) -> Expr {
-        Expr::new(ExprKind::Add(self, rhs))
+        Expr::new(ExprKind::Binary(BinOp::Add, self, rhs))
     }
 }
 
 impl Add<&Expr> for &Expr {
     type Output = Expr;
     fn add(self, rhs: &Expr) -> Expr {
-        Expr::new(ExprKind::Add(self.clone(), rhs.clone()))
+        Expr::new(ExprKind::Binary(BinOp::Add, self.clone(), rhs.clone()))
     }
 }
 
 impl Mul for Expr {
     type Output = Expr;
     fn mul(self, rhs: Expr) -> Expr {
-        Expr::new(ExprKind::Mul(self, rhs))
+        Expr::new(ExprKind::Binary(BinOp::Mul, self, rhs))
     }
 }
 
 impl Mul<&Expr> for &Expr {
     type Output = Expr;
     fn mul(self, rhs: &Expr) -> Expr {
-        Expr::new(ExprKind::Mul(self.clone(), rhs.clone()))
+        Expr::new(ExprKind::Binary(BinOp::Mul, self.clone(), rhs.clone()))
     }
 }

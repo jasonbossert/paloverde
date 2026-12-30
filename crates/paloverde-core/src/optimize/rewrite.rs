@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::ir::BinOp;
 use crate::ir::semantic::{
     DataType, Graph, GraphNode, GridSpec, MathMode, NodeId, RasterOp, ScalarOp,
 };
@@ -14,8 +15,7 @@ enum NodeKey {
     ConstF32(u32),
     ScalarInput(String, DataType),
     CellParam(usize),
-    Add(NodeId, NodeId),
-    Mul(NodeId, NodeId),
+    Binary(BinOp, NodeId, NodeId),
     RasterInput(String, GridSpec),
     RasterMap {
         inputs: Vec<NodeId>,
@@ -28,12 +28,11 @@ impl From<&GraphNode> for NodeKey {
     fn from(node: &GraphNode) -> Self {
         match node {
             GraphNode::Scalar(ScalarOp::ConstF32(v)) => Self::ConstF32(v.to_bits()),
-            GraphNode::Scalar(ScalarOp::ScalarInput { name, dtype }) => {
+            GraphNode::Scalar(ScalarOp::Input { name, dtype }) => {
                 Self::ScalarInput(name.clone(), *dtype)
             }
             GraphNode::Scalar(ScalarOp::CellParam(idx)) => Self::CellParam(*idx),
-            GraphNode::Scalar(ScalarOp::Add(l, r)) => Self::Add(*l, *r),
-            GraphNode::Scalar(ScalarOp::Mul(l, r)) => Self::Mul(*l, *r),
+            GraphNode::Scalar(ScalarOp::Binary(op, l, r)) => Self::Binary(*op, *l, *r),
             GraphNode::Raster(RasterOp::Input { name, grid }) => {
                 Self::RasterInput(name.clone(), *grid)
             }
@@ -201,32 +200,24 @@ impl<'a> Rewriter<'a> {
 
         let out_id = match node {
             GraphNode::Scalar(
-                ScalarOp::ConstF32(_) | ScalarOp::ScalarInput { .. } | ScalarOp::CellParam(_),
+                ScalarOp::ConstF32(_) | ScalarOp::Input { .. } | ScalarOp::CellParam(_),
             ) => self.builder.intern(node.clone()),
-            GraphNode::Scalar(ScalarOp::Add(src_l, src_r)) => {
+            GraphNode::Scalar(ScalarOp::Binary(op, src_l, src_r)) => {
                 let new_l = self.rewrite_scalar(*src_l, map_inputs, scalar_memo);
                 let new_r = self.rewrite_scalar(*src_r, map_inputs, scalar_memo);
 
-                if let Some(folded) = self.try_fold_add(new_l, new_r) {
+                let folded = match op {
+                    BinOp::Add => self.try_fold_add(new_l, new_r),
+                    BinOp::Mul => {
+                        self.try_fold_mul(*src_l, *src_r, new_l, new_r, out_dt, map_inputs)
+                    }
+                };
+                if let Some(folded) = folded {
                     self.applied_rewrite = true;
                     folded
                 } else {
                     self.builder
-                        .intern(GraphNode::Scalar(ScalarOp::Add(new_l, new_r)))
-                }
-            }
-            GraphNode::Scalar(ScalarOp::Mul(src_l, src_r)) => {
-                let new_l = self.rewrite_scalar(*src_l, map_inputs, scalar_memo);
-                let new_r = self.rewrite_scalar(*src_r, map_inputs, scalar_memo);
-
-                if let Some(folded) =
-                    self.try_fold_mul(*src_l, *src_r, new_l, new_r, out_dt, map_inputs)
-                {
-                    self.applied_rewrite = true;
-                    folded
-                } else {
-                    self.builder
-                        .intern(GraphNode::Scalar(ScalarOp::Mul(new_l, new_r)))
+                        .intern(GraphNode::Scalar(ScalarOp::Binary(*op, new_l, new_r)))
                 }
             }
             GraphNode::Raster(_) => unreachable!("scalar body cannot reference raster node"),

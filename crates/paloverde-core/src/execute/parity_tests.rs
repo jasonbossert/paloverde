@@ -1,4 +1,4 @@
-//! Differential property-based parity tests (`eval_reference` vs `optimize` vs `CraneliftBackend`).
+//! Differential property-based parity tests (`eval_reference` vs `optimize` vs `execute_compiled`).
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
@@ -8,6 +8,7 @@ use proptest::prelude::*;
 
 use crate::bind::bind;
 use crate::compile::compile_plan;
+use crate::ir::BinOp;
 use crate::ir::ast::{Expr, ExprKind, lit, raster, var};
 use crate::ir::semantic::{
     DataType, GridSpec, Layout, MathMode, MetadataBinding, RasterOp, ScalarMetadata, ScalarOp,
@@ -18,25 +19,26 @@ use crate::raster::{RasterBuffer, RuntimeValue};
 
 use super::{EvalResult, eval_reference, execute_compiled};
 
-/// Compile-time guard: adding a new `ExprKind`, `ScalarOp`, or `RasterOp` variant
+/// Compile-time guard: adding a new `BinOp`, `ExprKind`, `ScalarOp`, or `RasterOp` variant
 /// fails compilation here until the `proptest` DAG generator is updated to cover it.
 #[allow(dead_code)]
-fn assert_all_ops_covered(kind: &ExprKind, scalar: &ScalarOp, raster_op: &RasterOp) {
+fn assert_all_ops_covered(binop: BinOp, kind: &ExprKind, scalar: &ScalarOp, raster_op: &RasterOp) {
+    match binop {
+        BinOp::Add | BinOp::Mul => {}
+    }
     match kind {
         ExprKind::ConstF32(_)
         | ExprKind::Var(_)
         | ExprKind::Raster(_)
         | ExprKind::BoundRaster(_)
         | ExprKind::CompiledCall(_)
-        | ExprKind::Add(_, _)
-        | ExprKind::Mul(_, _) => {}
+        | ExprKind::Binary(_, _, _) => {}
     }
     match scalar {
         ScalarOp::ConstF32(_)
-        | ScalarOp::ScalarInput { .. }
+        | ScalarOp::Input { .. }
         | ScalarOp::CellParam(_)
-        | ScalarOp::Add(_, _)
-        | ScalarOp::Mul(_, _) => {}
+        | ScalarOp::Binary(_, _, _) => {}
     }
     match raster_op {
         RasterOp::Input { .. } | RasterOp::Map { .. } => {}
