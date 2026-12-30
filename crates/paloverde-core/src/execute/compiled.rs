@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::compile::{BufferDesc, CompiledPlan, RasterKernelFn};
 use crate::error::{PaloverdeError, Result};
 use crate::ir::physical::{BufferRole, JitSegment, OutputTarget, PhysicalPlan, Segment};
-use crate::ir::semantic::{GridSpec, Layout};
+use crate::ir::semantic::GridSpec;
 use crate::raster::{RasterBuffer, RasterView, RuntimeValue};
 
 use super::{EvalResult, collect_scalars};
@@ -37,12 +37,7 @@ pub fn execute_compiled(
             let out_template = plan.buffers[out_buf_id.0].grid();
             let shape = runtime_shape.unwrap_or(out_template.shape);
             let out_grid = GridSpec::new(out_template.layout(), out_template.data_type(), shape);
-            if !matches!(out_grid.layout(), Layout::RowMajor) {
-                return Err(PaloverdeError::Execution(format!(
-                    "unsupported output layout {:?}; only RowMajor is supported",
-                    out_grid.layout()
-                )));
-            }
+            out_grid.require_row_major("output")?;
             let out_len = out_grid.checked_len().ok_or_else(|| {
                 PaloverdeError::Execution(format!(
                     "output grid shape {:?} overflows cell count",
@@ -98,45 +93,11 @@ fn resolve_input_views<'a>(
             )));
         };
         let view = *view;
-        if !matches!(view.grid.layout(), Layout::RowMajor) {
-            return Err(PaloverdeError::Execution(format!(
-                "unsupported layout {:?} for `{name}`; only RowMajor is supported",
-                view.grid.layout()
-            )));
-        }
+        view.validate(name)?;
         if !view.grid.matches_schema(grid) {
             return Err(PaloverdeError::Execution(format!(
                 "runtime layout/dtype mismatch for `{name}`: expected {grid}, got {}",
                 view.grid
-            )));
-        }
-        let expected_len = view.grid.checked_len().ok_or_else(|| {
-            PaloverdeError::Execution(format!(
-                "runtime grid shape {:?} for `{name}` overflows cell count",
-                view.grid.shape
-            ))
-        })?;
-        if expected_len
-            .checked_mul(std::mem::size_of::<f32>())
-            .is_none()
-        {
-            return Err(PaloverdeError::Execution(format!(
-                "runtime grid shape {:?} for `{name}` overflows byte size",
-                view.grid.shape
-            )));
-        }
-        if view.values.len() != expected_len {
-            return Err(PaloverdeError::Execution(format!(
-                "runtime buffer length mismatch for `{name}`: values len {} != expected {expected_len}",
-                view.values.len()
-            )));
-        }
-        if let Some(mask) = view.valid
-            && mask.len() != expected_len
-        {
-            return Err(PaloverdeError::Execution(format!(
-                "runtime validity mask length mismatch for `{name}`: mask len {} != expected {expected_len}",
-                mask.len()
             )));
         }
         match runtime_shape {
