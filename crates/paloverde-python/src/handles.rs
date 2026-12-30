@@ -3,6 +3,7 @@
 use numpy::PyArray2;
 use paloverde::config::BuildConfig;
 use paloverde::error::{PaloverdeError as CoreError, SourceSpan};
+use paloverde::ir::BinOp;
 use paloverde::ir::ast::Expr;
 use paloverde::raster::RasterView;
 use paloverde::{Raster, Scalar};
@@ -16,30 +17,22 @@ static SYS_GETFRAME: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 use crate::config::{PyMathMode, active_exec_config, active_math_mode};
 use crate::numpy_io::{PyRasterOutput, view_to_numpy_filled, view_to_numpy_parts};
-use crate::{dtype_name, extract_f32_non_bool, layout_name, to_py_err};
+use crate::{extract_f32_non_bool, to_py_err};
 
-#[derive(Clone, Copy)]
-pub(crate) enum BinaryOp {
-    Add,
-    Mul,
+pub(crate) fn binop_expr_fn(op: BinOp) -> fn(Expr, Expr) -> Expr {
+    match op {
+        BinOp::Add => |a, b| a + b,
+        BinOp::Mul => |a, b| a * b,
+    }
 }
 
-impl BinaryOp {
-    pub(crate) fn expr_fn(self) -> fn(Expr, Expr) -> Expr {
-        match self {
-            BinaryOp::Add => |a, b| a + b,
-            BinaryOp::Mul => |a, b| a * b,
-        }
-    }
-
-    pub(crate) fn apply<L, R, O>(self, lhs: L, rhs: R) -> O
-    where
-        L: std::ops::Add<R, Output = O> + std::ops::Mul<R, Output = O>,
-    {
-        match self {
-            BinaryOp::Add => lhs + rhs,
-            BinaryOp::Mul => lhs * rhs,
-        }
+pub(crate) fn apply_binop<L, R, O>(op: BinOp, lhs: L, rhs: R) -> O
+where
+    L: std::ops::Add<R, Output = O> + std::ops::Mul<R, Output = O>,
+{
+    match op {
+        BinOp::Add => lhs + rhs,
+        BinOp::Mul => lhs * rhs,
     }
 }
 
@@ -73,21 +66,21 @@ impl PyScalar {
         &self,
         py: Python<'_>,
         other: &Bound<'_, PyAny>,
-        op: BinaryOp,
+        op: BinOp,
         reversed: bool,
     ) -> PyResult<Py<PyAny>> {
         let mode = active_math_mode(py)?;
         let inner = if let Ok(s) = other.extract::<PyRef<'_, PyScalar>>() {
             if reversed {
-                op.apply(&s.inner, &self.inner)
+                apply_binop(op, &s.inner, &self.inner)
             } else {
-                op.apply(&self.inner, &s.inner)
+                apply_binop(op, &self.inner, &s.inner)
             }
         } else if let Some(v) = extract_f32_non_bool(other) {
             if reversed {
-                op.apply(v, &self.inner)
+                apply_binop(op, v, &self.inner)
             } else {
-                op.apply(&self.inner, v)
+                apply_binop(op, &self.inner, v)
             }
         } else {
             return Ok(py.NotImplemented());
@@ -110,11 +103,11 @@ impl PyScalar {
 
     #[getter]
     fn dtype(&self) -> &'static str {
-        dtype_name(self.inner.dtype())
+        self.inner.dtype().as_str()
     }
 
     fn __repr__(&self) -> String {
-        let dtype = dtype_name(self.inner.dtype());
+        let dtype = self.inner.dtype().as_str();
         match self.inner.const_value() {
             Some(v) => format!("Scalar(value={v:?}, dtype='{dtype}')"),
             None => format!("Scalar(dtype='{dtype}', lazy=True)"),
@@ -169,12 +162,12 @@ impl PyScalar {
         ))]
         rhs: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        self.binary_op(py, rhs, BinaryOp::Add, false)
+        self.binary_op(py, rhs, BinOp::Add, false)
     }
 
     #[gen_stub(override_return_type(type_repr = "Scalar"))]
     fn __radd__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.binary_op(py, lhs, BinaryOp::Add, true)
+        self.binary_op(py, lhs, BinOp::Add, true)
     }
 
     #[gen_stub(override_return_type(type_repr = "Scalar"))]
@@ -187,12 +180,12 @@ impl PyScalar {
         ))]
         rhs: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        self.binary_op(py, rhs, BinaryOp::Mul, false)
+        self.binary_op(py, rhs, BinOp::Mul, false)
     }
 
     #[gen_stub(override_return_type(type_repr = "Scalar"))]
     fn __rmul__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.binary_op(py, lhs, BinaryOp::Mul, true)
+        self.binary_op(py, lhs, BinOp::Mul, true)
     }
 }
 
@@ -224,24 +217,28 @@ impl PyRaster {
         &self,
         py: Python<'_>,
         other: &Bound<'_, PyAny>,
-        op: BinaryOp,
+        op: BinOp,
         reversed: bool,
     ) -> PyResult<Py<PyAny>> {
         let mode = active_math_mode(py)?;
         let inner = if !reversed && let Ok(r) = other.extract::<PyRef<'_, PyRaster>>() {
-            self.inner
-                .combine_with_span_and_mode(&r.inner, op.expr_fn(), py_caller_span(py), mode)
+            self.inner.combine_with_span_and_mode(
+                &r.inner,
+                binop_expr_fn(op),
+                py_caller_span(py),
+                mode,
+            )
         } else if let Ok(s) = other.extract::<PyRef<'_, PyScalar>>() {
             if reversed {
-                op.apply(&s.inner, &self.inner).with_math_mode(mode)
+                apply_binop(op, &s.inner, &self.inner).with_math_mode(mode)
             } else {
-                op.apply(&self.inner, &s.inner).with_math_mode(mode)
+                apply_binop(op, &self.inner, &s.inner).with_math_mode(mode)
             }
         } else if let Some(v) = extract_f32_non_bool(other) {
             if reversed {
-                op.apply(v, &self.inner).with_math_mode(mode)
+                apply_binop(op, v, &self.inner).with_math_mode(mode)
             } else {
-                op.apply(&self.inner, v).with_math_mode(mode)
+                apply_binop(op, &self.inner, v).with_math_mode(mode)
             }
         } else {
             return Ok(py.NotImplemented());
@@ -275,12 +272,12 @@ impl PyRaster {
 
     #[getter]
     fn dtype(&self) -> &'static str {
-        dtype_name(self.inner.dtype())
+        self.inner.dtype().as_str()
     }
 
     #[getter]
     fn layout(&self) -> String {
-        layout_name(self.inner.layout())
+        self.inner.layout().to_string()
     }
 
     /// Whether this raster holds concrete in-memory data (owned buffer or
@@ -324,7 +321,7 @@ impl PyRaster {
         } else {
             parts.push("shape=symbolic".to_string());
         }
-        parts.push(format!("dtype='{}'", dtype_name(self.inner.dtype())));
+        parts.push(format!("dtype='{}'", self.inner.dtype().as_str()));
         if let Some(view) = self.inner.as_view() {
             parts.push("materialized=True".to_string());
             if view.valid.is_some() {
@@ -412,7 +409,7 @@ impl PyRaster {
         ))]
         rhs: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        self.binary_op(py, rhs, BinaryOp::Add, false)
+        self.binary_op(py, rhs, BinOp::Add, false)
     }
 
     #[gen_stub(override_return_type(type_repr = "Raster"))]
@@ -425,7 +422,7 @@ impl PyRaster {
         ))]
         lhs: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        self.binary_op(py, lhs, BinaryOp::Add, true)
+        self.binary_op(py, lhs, BinOp::Add, true)
     }
 
     #[gen_stub(override_return_type(type_repr = "Raster"))]
@@ -438,7 +435,7 @@ impl PyRaster {
         ))]
         rhs: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        self.binary_op(py, rhs, BinaryOp::Mul, false)
+        self.binary_op(py, rhs, BinOp::Mul, false)
     }
 
     #[gen_stub(override_return_type(type_repr = "Raster"))]
@@ -451,7 +448,7 @@ impl PyRaster {
         ))]
         lhs: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        self.binary_op(py, lhs, BinaryOp::Mul, true)
+        self.binary_op(py, lhs, BinOp::Mul, true)
     }
 
     fn __bool__(&self) -> PyResult<bool> {
@@ -465,22 +462,25 @@ impl PyRaster {
         &self,
         py: Python<'_>,
         dtype: Option<&Bound<'_, PyAny>>,
-        copy: Option<&Bound<'_, PyAny>>,
+        copy: Option<bool>,
     ) -> PyResult<Py<PyAny>> {
         let Some(view) = self.inner.as_view() else {
             return Err(PyTypeError::new_err(
                 "Cannot implicitly convert lazy Raster to NumPy; call .compute() or .to_numpy()",
             ));
         };
-        let arr = view_to_numpy_filled(py, view, f32::NAN)?;
-        if dtype.is_none() && copy.is_none() {
-            return Ok(arr.into_any());
+        if copy == Some(false) {
+            return Err(PyValueError::new_err(
+                "Unable to avoid copy while converting Raster to a NumPy array",
+            ));
         }
+        let arr = view_to_numpy_filled(py, view, f32::NAN)?;
+        let Some(dt) = dtype else {
+            return Ok(arr.into_any());
+        };
         let np = py.import("numpy")?;
         let kwargs = pyo3::types::PyDict::new(py);
-        if let Some(dt) = dtype {
-            kwargs.set_item("dtype", dt)?;
-        }
+        kwargs.set_item("dtype", dt)?;
         let converted = np.call_method("asarray", (arr,), Some(&kwargs))?;
         Ok(converted.unbind())
     }

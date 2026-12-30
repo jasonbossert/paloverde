@@ -358,7 +358,23 @@ def test_numpy_scalar_interop_not_implemented_and_array_kwargs() -> None:
     with pytest.raises(TypeError, match="unsupported operand type"):
         _ = pv.ir.raster("x") + True
 
-    # NumPy 2.x __array__(dtype=..., copy=...) kwargs: lazy fails, materialized succeeds.
+    # NumPy 2.x __array__(dtype=..., copy=...) kwargs: lazy fails, materialized succeeds,
+    # and copy=False raises ValueError since conversion allocates a new array.
     with pytest.raises(TypeError, match="lazy Raster"):
         np.array(r * 2.0, dtype=np.float32, copy=True)
+    with pytest.raises(TypeError, match="lazy Raster"):
+        np.array(r * 2.0, copy=False)
+    np.testing.assert_array_equal(np.array(r, copy=None), arr)
+    np.testing.assert_array_equal(np.array(r, copy=True), arr)
     np.testing.assert_array_equal(np.array(r, dtype=np.float64), arr.astype(np.float64))
+    np.testing.assert_array_equal(
+        np.array(r, dtype=np.float64, copy=True), arr.astype(np.float64)
+    )
+    with pytest.raises(ValueError, match="Unable to avoid copy"):
+        np.array(r, copy=False)
+    with pytest.raises(ValueError, match="Unable to avoid copy"):
+        np.asarray(r, copy=False)
+    with pytest.raises(ValueError, match="Unable to avoid copy"):
+        np.array(r, dtype=np.float32, copy=False)
+    with pytest.raises(ValueError, match="Unable to avoid copy"):
+        r.__array__(copy=False)

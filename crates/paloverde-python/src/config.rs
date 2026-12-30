@@ -1,6 +1,6 @@
 //! Context-local configuration bridging between Python (`paloverde.config`) and Rust.
 
-use paloverde::config::{BuildConfig, ExecConfig};
+use paloverde::config::ExecConfig;
 use paloverde::ir::semantic::MathMode;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -52,13 +52,4 @@ pub(crate) fn active_exec_config(py: Python<'_>) -> PyResult<ExecConfig> {
         threads: exec_obj.getattr(intern!(py, "threads"))?.extract()?,
         memory_limit: exec_obj.getattr(intern!(py, "memory_limit"))?.extract()?,
     })
-}
-
-#[allow(dead_code)]
-pub(crate) fn active_configs(py: Python<'_>) -> PyResult<(BuildConfig, ExecConfig)> {
-    let build_cfg = BuildConfig {
-        math_mode: active_math_mode(py)?,
-    };
-    let exec_cfg = active_exec_config(py)?;
-    Ok((build_cfg, exec_cfg))
 }

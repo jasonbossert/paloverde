@@ -28,17 +28,21 @@ pub enum DataType {
     F32,
 }
 
-impl fmt::Display for DataType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl DataType {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            DataType::F32 => write!(f, "float32"),
+            DataType::F32 => "float32",
         }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, DataType::F32)
     }
 }
 
-impl DataType {
-    pub fn is_float(self) -> bool {
-        matches!(self, DataType::F32)
+impl fmt::Display for DataType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
