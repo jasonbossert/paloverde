@@ -147,15 +147,27 @@ impl<'a> KernelCx<'a> {
     }
 
     /// Loads `count` `f32` scalar arguments from `scalars_ptr`.
-    pub(super) fn load_scalar_inputs(&mut self, scalars_ptr: Value, count: usize) -> Vec<Value> {
-        (0..count)
-            .map(|idx| {
-                let off = (idx * std::mem::size_of::<f32>()) as i32;
-                self.bcx
-                    .ins()
-                    .load(types::F32, MachMemFlags::trusted(), scalars_ptr, off)
-            })
-            .collect()
+    pub(super) fn load_scalar_inputs(
+        &mut self,
+        scalars_ptr: Value,
+        count: usize,
+    ) -> Result<Vec<Value>> {
+        let mut vals = Vec::with_capacity(count);
+        for idx in 0..count {
+            let byte_off = idx
+                .checked_mul(std::mem::size_of::<f32>())
+                .and_then(|o| i32::try_from(o).ok())
+                .ok_or_else(|| {
+                    PaloverdeError::Compile(format!("scalar input offset overflow at index {idx}"))
+                })?;
+            vals.push(self.bcx.ins().load(
+                types::F32,
+                MachMemFlags::trusted(),
+                scalars_ptr,
+                byte_off,
+            ));
+        }
+        Ok(vals)
     }
 
     /// Lowers a topologically ordered slice of `KernelOp`s into Cranelift SSA `Value`s.
@@ -166,13 +178,42 @@ impl<'a> KernelCx<'a> {
         mut load_cell: impl FnMut(&mut Self, usize) -> Result<Value>,
     ) -> Result<Vec<Value>> {
         let mut ssa = Vec::with_capacity(ops.len());
-        for op in ops {
+        for (op_idx, op) in ops.iter().enumerate() {
             let val = match op {
                 KernelOp::ConstF32(v) => self.bcx.ins().f32const(*v),
-                KernelOp::ScalarInput(idx) => scalar_vals[*idx],
+                KernelOp::ScalarInput(idx) => *scalar_vals.get(*idx).ok_or_else(|| {
+                    PaloverdeError::Compile(format!(
+                        "KernelOp::ScalarInput({idx}) out of bounds (len={})",
+                        scalar_vals.len()
+                    ))
+                })?,
                 KernelOp::LoadCell(k) => load_cell(self, *k)?,
-                KernelOp::Add(l, r) => self.bcx.ins().fadd(ssa[*l], ssa[*r]),
-                KernelOp::Mul(l, r) => self.bcx.ins().fmul(ssa[*l], ssa[*r]),
+                KernelOp::Add(l, r) => {
+                    let lv = *ssa.get(*l).ok_or_else(|| {
+                        PaloverdeError::Compile(format!(
+                            "KernelOp::Add lhs {l} out of bounds at op {op_idx}"
+                        ))
+                    })?;
+                    let rv = *ssa.get(*r).ok_or_else(|| {
+                        PaloverdeError::Compile(format!(
+                            "KernelOp::Add rhs {r} out of bounds at op {op_idx}"
+                        ))
+                    })?;
+                    self.bcx.ins().fadd(lv, rv)
+                }
+                KernelOp::Mul(l, r) => {
+                    let lv = *ssa.get(*l).ok_or_else(|| {
+                        PaloverdeError::Compile(format!(
+                            "KernelOp::Mul lhs {l} out of bounds at op {op_idx}"
+                        ))
+                    })?;
+                    let rv = *ssa.get(*r).ok_or_else(|| {
+                        PaloverdeError::Compile(format!(
+                            "KernelOp::Mul rhs {r} out of bounds at op {op_idx}"
+                        ))
+                    })?;
+                    self.bcx.ins().fmul(lv, rv)
+                }
             };
             ssa.push(val);
         }
@@ -235,40 +276,63 @@ pub(super) struct HoistedBuffer {
 
 impl HoistedBuffer {
     /// Loads `count` `BufferDesc` structs from `descs_ptr` into hoisted SSA values.
-    pub(super) fn load_descs(cx: &mut KernelCx<'_>, descs_ptr: Value, count: usize) -> Vec<Self> {
+    pub(super) fn load_descs(
+        cx: &mut KernelCx<'_>,
+        descs_ptr: Value,
+        count: usize,
+    ) -> Result<Vec<Self>> {
         let ptr_ty = cx.ptr_ty();
         let zero = cx.zero_idx();
-        let desc_size = std::mem::size_of::<BufferDesc>() as i32;
-        let vals_off = offset_of!(BufferDesc, vals) as i32;
-        let valid_off = offset_of!(BufferDesc, valid) as i32;
-        let stride_off = offset_of!(BufferDesc, stride) as i32;
+        let desc_size = std::mem::size_of::<BufferDesc>();
+        let vals_off = offset_of!(BufferDesc, vals);
+        let valid_off = offset_of!(BufferDesc, valid);
+        let stride_off = offset_of!(BufferDesc, stride);
 
-        (0..count)
-            .map(|k| {
-                let base = (k as i32) * desc_size;
-                let vals =
-                    cx.bcx
-                        .ins()
-                        .load(ptr_ty, MachMemFlags::trusted(), descs_ptr, base + vals_off);
-                let valid =
-                    cx.bcx
-                        .ins()
-                        .load(ptr_ty, MachMemFlags::trusted(), descs_ptr, base + valid_off);
-                let has_mask = cx.bcx.ins().icmp(IntCC::NotEqual, valid, zero);
-                let stride = cx.bcx.ins().load(
-                    ptr_ty,
-                    MachMemFlags::trusted(),
-                    descs_ptr,
-                    base + stride_off,
-                );
-                Self {
-                    vals,
-                    valid,
-                    has_mask,
-                    stride,
-                }
-            })
-            .collect()
+        let mut bufs = Vec::with_capacity(count);
+        for k in 0..count {
+            let base = k.checked_mul(desc_size).ok_or_else(|| {
+                PaloverdeError::Compile(format!("BufferDesc offset overflow at index {k}"))
+            })?;
+            let vals_byte_off = base
+                .checked_add(vals_off)
+                .and_then(|o| i32::try_from(o).ok())
+                .ok_or_else(|| {
+                    PaloverdeError::Compile(format!("BufferDesc vals offset overflow at {k}"))
+                })?;
+            let valid_byte_off = base
+                .checked_add(valid_off)
+                .and_then(|o| i32::try_from(o).ok())
+                .ok_or_else(|| {
+                    PaloverdeError::Compile(format!("BufferDesc valid offset overflow at {k}"))
+                })?;
+            let stride_byte_off = base
+                .checked_add(stride_off)
+                .and_then(|o| i32::try_from(o).ok())
+                .ok_or_else(|| {
+                    PaloverdeError::Compile(format!("BufferDesc stride offset overflow at {k}"))
+                })?;
+
+            let vals = cx
+                .bcx
+                .ins()
+                .load(ptr_ty, MachMemFlags::trusted(), descs_ptr, vals_byte_off);
+            let valid =
+                cx.bcx
+                    .ins()
+                    .load(ptr_ty, MachMemFlags::trusted(), descs_ptr, valid_byte_off);
+            let has_mask = cx.bcx.ins().icmp(IntCC::NotEqual, valid, zero);
+            let stride =
+                cx.bcx
+                    .ins()
+                    .load(ptr_ty, MachMemFlags::trusted(), descs_ptr, stride_byte_off);
+            bufs.push(Self {
+                vals,
+                valid,
+                has_mask,
+                stride,
+            });
+        }
+        Ok(bufs)
     }
 
     #[inline]

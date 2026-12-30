@@ -33,9 +33,16 @@ pub type ScalarKernelFn = unsafe extern "C" fn(*const f32) -> f32;
 /// Compiled native code and execution metadata for a `PhysicalPlan`.
 pub struct CompiledPlan {
     module: Option<JITModule>,
-    pub plan: PhysicalPlan,
-    pub segment_fns: Vec<RasterKernelFn>,
-    pub scalar_fn: Option<ScalarKernelFn>,
+    pub(crate) plan: PhysicalPlan,
+    pub(crate) segment_fns: Vec<RasterKernelFn>,
+    pub(crate) scalar_fn: Option<ScalarKernelFn>,
+}
+
+impl CompiledPlan {
+    /// Returns the lowered `PhysicalPlan` compiled into this plan.
+    pub fn plan(&self) -> &PhysicalPlan {
+        &self.plan
+    }
 }
 
 impl std::fmt::Debug for CompiledPlan {
@@ -69,7 +76,12 @@ impl Drop for CompiledPlan {
 
 /// Compiles a `PhysicalPlan` into native machine code via Cranelift (`opt_level = "speed"`).
 pub fn compile_plan(plan: &PhysicalPlan) -> Result<CompiledPlan> {
-    let builder = JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names())
+    #[cfg(any(debug_assertions, test))]
+    let flags: &[(&str, &str)] = &[("opt_level", "speed"), ("enable_verifier", "true")];
+    #[cfg(not(any(debug_assertions, test)))]
+    let flags: &[(&str, &str)] = &[("opt_level", "speed")];
+
+    let builder = JITBuilder::with_flags(flags, default_libcall_names())
         .map_err(|e| PaloverdeError::Compile(format!("cranelift JITBuilder error: {e}")))?;
     let mut module = JITModule::new(builder);
     let mut fb_ctx = FunctionBuilderContext::new();

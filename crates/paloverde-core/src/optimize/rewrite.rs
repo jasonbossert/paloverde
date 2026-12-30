@@ -77,10 +77,6 @@ impl GvnGraph {
         self.graph.get(id)
     }
 
-    fn len(&self) -> usize {
-        self.graph.nodes.len()
-    }
-
     fn into_graph(mut self, root: NodeId) -> Graph {
         self.graph.root = Some(root);
         self.graph
@@ -290,6 +286,6 @@ pub(crate) fn rewrite_pass(
     let meta = (math_mode == MathMode::Fast).then(|| compute_meta(graph));
     let mut rewriter = Rewriter::new(graph, meta.as_deref(), math_mode);
     let new_root = rewriter.rewrite_node(root);
-    let changed = rewriter.applied_rewrite || rewriter.builder.len() != graph.nodes.len();
+    let changed = rewriter.applied_rewrite;
     (rewriter.builder.into_graph(new_root), new_root, changed)
 }

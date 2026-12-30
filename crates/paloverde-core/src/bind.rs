@@ -1,5 +1,5 @@
 //! Stage 1: `ir::ast::Expr` + `MetadataBinding`s ──▶ `ir::semantic::Graph`.
-//! Preserves `Rc` DAG sharing and defers type/grid errors onto `Graph` for `validate()`.
+//! Preserves `Arc` DAG sharing and defers type/grid errors onto `Graph` for `validate()`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,8 +47,10 @@ struct Binder<'a> {
     graph: Graph,
     memo: HashMap<usize, NodeId>,
     symbolic_inputs: HashMap<String, NodeId>,
+    symbolic_scalars: HashMap<String, NodeId>,
     bound_inputs: HashMap<usize, NodeId>,
     bound_sources: Vec<BoundSource>,
+    next_bound_idx: usize,
 }
 
 impl<'a> Binder<'a> {
@@ -58,8 +60,20 @@ impl<'a> Binder<'a> {
             graph: Graph::new(),
             memo: HashMap::new(),
             symbolic_inputs: HashMap::new(),
+            symbolic_scalars: HashMap::new(),
             bound_inputs: HashMap::new(),
             bound_sources: Vec::new(),
+            next_bound_idx: 0,
+        }
+    }
+
+    fn next_bound_name(&mut self) -> String {
+        loop {
+            let name = format!("__src_{}", self.next_bound_idx);
+            self.next_bound_idx += 1;
+            if !self.bindings.contains_key(&name) {
+                return name;
+            }
         }
     }
 }
@@ -73,8 +87,8 @@ impl<'a> Binder<'a> {
 
         let id = match expr.kind() {
             ExprKind::ConstF32(v) => self.graph.push_scalar(ScalarOp::ConstF32(*v)),
-            ExprKind::Var(name) => self.bind_var(name),
-            ExprKind::Raster(name) => self.bind_symbolic_raster(name),
+            ExprKind::Var(name) => self.bind_var(name, expr.span()),
+            ExprKind::Raster(name) => self.bind_symbolic_raster(name, expr.span()),
             ExprKind::BoundRaster(data_source) => self.bind_bound_raster(data_source),
             ExprKind::CompiledCall(call) => self.bind_compiled_call(call),
             ExprKind::Add(lhs, rhs) => self.bind_binop(BinOp::Add, lhs, rhs, expr.span()),
@@ -91,22 +105,31 @@ impl<'a> Binder<'a> {
         id
     }
 
-    fn bind_var(&mut self, name: &str) -> NodeId {
+    fn bind_var(&mut self, name: &str, span: Option<&SourceSpan>) -> NodeId {
+        if let Some(&id) = self.symbolic_scalars.get(name) {
+            return id;
+        }
         match self.bindings.get(name) {
-            Some(MetadataBinding::Scalar(meta)) => self.graph.push_scalar(ScalarOp::ScalarInput {
-                name: name.to_string(),
-                dtype: meta.data_type,
-            }),
-            Some(MetadataBinding::Grid(_)) => self.record_placeholder_error(ValidationError::new(
-                ValidationErrorKind::KindMismatch {
+            Some(MetadataBinding::Scalar(meta)) => {
+                let id = self.graph.push_scalar(ScalarOp::ScalarInput {
+                    name: name.to_string(),
+                    dtype: meta.data_type,
+                });
+                self.symbolic_scalars.insert(name.to_string(), id);
+                id
+            }
+            Some(MetadataBinding::Grid(_)) => self.record_placeholder_error(ValidationError {
+                kind: ValidationErrorKind::KindMismatch {
                     name: name.to_string(),
                     expected: "scalar",
                     found: "grid",
                 },
-            )),
-            None => self.record_placeholder_error(ValidationError::new(
-                ValidationErrorKind::UnboundSymbol(name.to_string()),
-            )),
+                span: span.cloned(),
+            }),
+            None => self.record_placeholder_error(ValidationError {
+                kind: ValidationErrorKind::UnboundSymbol(name.to_string()),
+                span: span.cloned(),
+            }),
         }
     }
 
@@ -116,9 +139,9 @@ impl<'a> Binder<'a> {
             return id;
         }
 
-        let name = format!("__src_{}", self.bound_sources.len());
+        let name = self.next_bound_name();
         let id = self.graph.push_raster(RasterOp::Input {
-            name: name.clone(),
+            name,
             grid: data_source.grid(),
         });
         self.bound_inputs.insert(key, id);
@@ -133,9 +156,9 @@ impl<'a> Binder<'a> {
             return id;
         }
 
-        let name = format!("__src_{}", self.bound_sources.len());
+        let name = self.next_bound_name();
         let id = self.graph.push_raster(RasterOp::Input {
-            name: name.clone(),
+            name,
             grid: call.grid,
         });
         self.bound_inputs.insert(key, id);
@@ -144,7 +167,7 @@ impl<'a> Binder<'a> {
         id
     }
 
-    fn bind_symbolic_raster(&mut self, name: &str) -> NodeId {
+    fn bind_symbolic_raster(&mut self, name: &str, span: Option<&SourceSpan>) -> NodeId {
         if let Some(&id) = self.symbolic_inputs.get(name) {
             return id;
         }
@@ -157,16 +180,18 @@ impl<'a> Binder<'a> {
                 self.symbolic_inputs.insert(name.to_string(), id);
                 id
             }
-            Some(MetadataBinding::Scalar(_)) => self.record_placeholder_error(
-                ValidationError::new(ValidationErrorKind::KindMismatch {
+            Some(MetadataBinding::Scalar(_)) => self.record_placeholder_error(ValidationError {
+                kind: ValidationErrorKind::KindMismatch {
                     name: name.to_string(),
                     expected: "grid",
                     found: "scalar",
-                }),
-            ),
-            None => self.record_placeholder_error(ValidationError::new(
-                ValidationErrorKind::UnboundSymbol(name.to_string()),
-            )),
+                },
+                span: span.cloned(),
+            }),
+            None => self.record_placeholder_error(ValidationError {
+                kind: ValidationErrorKind::UnboundSymbol(name.to_string()),
+                span: span.cloned(),
+            }),
         }
     }
 

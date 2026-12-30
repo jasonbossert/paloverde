@@ -7,7 +7,7 @@ use crate::error::{PaloverdeError, Result};
 use crate::ir::physical::{
     BufferId, BufferRole, JitSegment, KernelOp, OutputTarget, PhysicalPlan, Segment,
 };
-use crate::ir::semantic::{Graph, GraphNode, MathMode, NodeId, RasterOp, ScalarOp};
+use crate::ir::semantic::{Graph, GraphNode, Layout, MathMode, NodeId, RasterOp, ScalarOp};
 
 /// Lowers a validated `semantic::Graph` into a `PhysicalPlan`.
 ///
@@ -101,6 +101,12 @@ impl<'a> RasterLowerer<'a> {
 
         let ssa = match node {
             GraphNode::Raster(RasterOp::Input { name, grid, .. }) => {
+                if !matches!(grid.layout, Layout::RowMajor) {
+                    return Err(PaloverdeError::Lowering(format!(
+                        "unsupported layout {:?} for raster `{name}`; only RowMajor is supported",
+                        grid.layout
+                    )));
+                }
                 let buf_id = *self.input_buf_by_node.entry(id).or_insert_with(|| {
                     let bid = BufferId(self.buffers.len());
                     self.buffers.push(BufferRole::Input {
@@ -116,7 +122,15 @@ impl<'a> RasterLowerer<'a> {
                 });
                 self.kernel.push_op(KernelOp::LoadCell(seg_in))
             }
-            GraphNode::Raster(RasterOp::Map { inputs, body, .. }) => {
+            GraphNode::Raster(RasterOp::Map {
+                inputs, body, grid, ..
+            }) => {
+                if !matches!(grid.layout, Layout::RowMajor) {
+                    return Err(PaloverdeError::Lowering(format!(
+                        "unsupported layout {:?}; only RowMajor is supported",
+                        grid.layout
+                    )));
+                }
                 let mut param_ssa = Vec::with_capacity(inputs.len());
                 for &in_id in inputs {
                     param_ssa.push(self.lower_node(in_id)?);

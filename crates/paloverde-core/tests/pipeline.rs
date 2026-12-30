@@ -183,3 +183,97 @@ fn jit_matches_reference_scalar_and_polymorphic_raster() {
         );
     }
 }
+
+#[test]
+fn execute_compiled_rejects_mismatched_slice_len_and_tiled_layout() {
+    use paloverde_core::raster::RasterView;
+
+    let grid = GridSpec::new(Layout::RowMajor, DataType::F32, (2, 2));
+    let expr = raster("dem") * lit(2.0);
+    let bindings = HashMap::from([("dem".to_string(), MetadataBinding::Grid(grid))]);
+    let graph = bind(&expr, &bindings);
+    let plan = lower(&graph, MathMode::Strict).unwrap();
+    let compiled = compile_plan(&plan).unwrap();
+
+    // Short values slice must fail safely instead of reading out of bounds.
+    let bad_view = RasterView {
+        grid,
+        values: &[1.0_f32],
+        valid: None,
+    };
+    let inputs = HashMap::from([("dem".to_string(), RuntimeValue::Raster(bad_view))]);
+    let err = execute_compiled(&compiled, &inputs).unwrap_err();
+    assert!(
+        err.to_string().contains("length mismatch"),
+        "unexpected error: {err}"
+    );
+
+    // Short validity mask must fail safely.
+    let bad_mask_view = RasterView {
+        grid,
+        values: &[1.0_f32, 2.0, 3.0, 4.0],
+        valid: Some(&[1_u8, 1]),
+    };
+    let inputs = HashMap::from([("dem".to_string(), RuntimeValue::Raster(bad_mask_view))]);
+    let err = execute_compiled(&compiled, &inputs).unwrap_err();
+    assert!(
+        err.to_string().contains("mask length mismatch"),
+        "unexpected error: {err}"
+    );
+
+    // Tiled layout is rejected explicitly rather than silently run as RowMajor.
+    let tiled_grid = GridSpec::new(Layout::Tiled { shape: (2, 2) }, DataType::F32, (2, 2));
+    let tiled_bindings = HashMap::from([("dem".to_string(), MetadataBinding::Grid(tiled_grid))]);
+    let tiled_graph = bind(&expr, &tiled_bindings);
+    assert!(lower(&tiled_graph, MathMode::Strict).is_err());
+    let tiled_buf = RasterBuffer::from_vec(tiled_grid, vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    let tiled_inputs = HashMap::from([("dem".to_string(), RuntimeValue::from(&tiled_buf))]);
+    assert!(eval_reference(&tiled_graph, &tiled_inputs).is_err());
+}
+
+#[test]
+fn eval_reference_handles_deep_shared_scalar_dag_in_linear_time() {
+    use paloverde_core::ir::semantic::{Graph, ScalarOp};
+
+    let mut graph = Graph::new();
+    let mut cur = graph.push_scalar(ScalarOp::ConstF32(1.0));
+    for _ in 0..40 {
+        cur = graph.push_scalar(ScalarOp::Add(cur, cur));
+    }
+    graph.root = Some(cur);
+
+    let out = eval_reference(&graph, &HashMap::new())
+        .unwrap()
+        .into_scalar_f32()
+        .unwrap();
+    assert_eq!(out, (2.0_f32).powi(40));
+}
+
+#[test]
+fn optimizer_trait_reports_iteration_budget_exhaustion_and_symbolic_validate_checks_layout() {
+    use paloverde_core::handle::Raster;
+    use paloverde_core::optimize::{DirectPassOptimizer, OptBudget, Optimizer};
+
+    // Nested identity maps need >1 iteration to fully converge; budget=1 reports stop_reason.
+    let expr = (raster("dem") * lit(1.0) + lit(0.0)) * lit(1.0);
+    let grid = GridSpec::new(Layout::RowMajor, DataType::F32, (2, 2));
+    let bindings = HashMap::from([("dem".to_string(), MetadataBinding::Grid(grid))]);
+    let graph = bind(&expr, &bindings);
+    let res = DirectPassOptimizer
+        .optimize(
+            &graph,
+            MathMode::Fast,
+            OptBudget {
+                max_fixpoint_iters: 1,
+                max_compile_ms: 100,
+            },
+        )
+        .unwrap();
+    assert!(res.stop_reason.is_some());
+
+    // Valid symbolic raster validates cleanly; mismatched symbolic layouts fail validation.
+    let sym_rm = Raster::symbolic("a", DataType::F32, Layout::RowMajor);
+    assert!(sym_rm.validate().is_ok());
+    let sym_tiled = Raster::symbolic("b", DataType::F32, Layout::Tiled { shape: (8, 8) });
+    assert!((&sym_rm + &sym_tiled).validate().is_err());
+}

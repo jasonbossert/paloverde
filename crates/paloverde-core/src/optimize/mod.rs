@@ -34,43 +34,69 @@ pub struct OptResult {
     pub stop_reason: Option<String>,
 }
 
-/// Runs bounded DAG optimization passes over a validated `semantic::Graph`.
-pub fn optimize(graph: &Graph, math_mode: MathMode, budget: OptBudget) -> Result<OptResult> {
-    let mut current_root = graph.validate()?;
-    let start = Instant::now();
-    let max_duration = Duration::from_millis(budget.max_compile_ms);
-    let mut current = graph.clone();
-    let mut fixpoint_iters = 0;
+/// Pluggable logical DAG optimizer interface (`semantic::Graph` ──▶ `semantic::Graph`).
+pub trait Optimizer {
+    fn optimize(&self, graph: &Graph, math_mode: MathMode, budget: OptBudget) -> Result<OptResult>;
+}
 
-    for iter in 0..budget.max_fixpoint_iters {
-        if start.elapsed() > max_duration {
-            return Ok(OptResult {
-                graph: current,
-                fixpoint_iters,
-                stop_reason: Some(format!(
-                    "compile budget ({} ms) exceeded before iter {iter}",
-                    budget.max_compile_ms
-                )),
-            });
+/// Default bounded direct Rust DAG optimizer (GVN, DCE, identity-map elimination,
+/// and guarded `MathMode::Fast` algebraic identities).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DirectPassOptimizer;
+
+impl Optimizer for DirectPassOptimizer {
+    fn optimize(&self, graph: &Graph, math_mode: MathMode, budget: OptBudget) -> Result<OptResult> {
+        let mut current_root = graph.validate()?;
+        let start = Instant::now();
+        let max_duration = Duration::from_millis(budget.max_compile_ms);
+        let mut current = graph.clone();
+        let mut fixpoint_iters = 0;
+        let mut last_changed = false;
+
+        for iter in 0..budget.max_fixpoint_iters {
+            if start.elapsed() > max_duration {
+                return Ok(OptResult {
+                    graph: current,
+                    fixpoint_iters,
+                    stop_reason: Some(format!(
+                        "compile budget ({} ms) exceeded before iter {iter}",
+                        budget.max_compile_ms
+                    )),
+                });
+            }
+
+            let (next_graph, next_root, changed) =
+                rewrite::rewrite_pass(&current, current_root, math_mode);
+
+            fixpoint_iters += 1;
+            current = next_graph;
+            current_root = next_root;
+            last_changed = changed;
+
+            if !changed {
+                break;
+            }
         }
 
-        let (next_graph, next_root, changed) =
-            rewrite::rewrite_pass(&current, current_root, math_mode);
+        let stop_reason = (budget.max_fixpoint_iters > 0 && last_changed).then(|| {
+            format!(
+                "max fixpoint iterations ({}) reached before convergence",
+                budget.max_fixpoint_iters
+            )
+        });
 
-        fixpoint_iters += 1;
-        current = next_graph;
-        current_root = next_root;
-
-        if !changed {
-            break;
-        }
+        Ok(OptResult {
+            graph: current,
+            fixpoint_iters,
+            stop_reason,
+        })
     }
+}
 
-    Ok(OptResult {
-        graph: current,
-        fixpoint_iters,
-        stop_reason: None,
-    })
+/// Runs bounded DAG optimization passes over a validated `semantic::Graph`
+/// using the default [`DirectPassOptimizer`].
+pub fn optimize(graph: &Graph, math_mode: MathMode, budget: OptBudget) -> Result<OptResult> {
+    DirectPassOptimizer.optimize(graph, math_mode, budget)
 }
 
 #[cfg(test)]

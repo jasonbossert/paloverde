@@ -57,7 +57,9 @@ pub struct RasterBuffer {
 impl RasterBuffer {
     /// Creates a new all-valid `RasterBuffer` from row-major `f32` values.
     pub fn from_vec(grid: GridSpec, values: Vec<f32>) -> Result<Self> {
-        let expected = grid.len();
+        let expected = grid.checked_len().ok_or_else(|| {
+            PaloverdeError::Execution(format!("grid shape {:?} overflows cell count", grid.shape))
+        })?;
         if values.len() != expected {
             return Err(PaloverdeError::Execution(format!(
                 "raster value count {} does not match grid shape {:?} ({expected} cells)",
@@ -74,7 +76,9 @@ impl RasterBuffer {
 
     /// Creates a `RasterBuffer` with an explicit validity mask (`1` = valid, `0` = NoData).
     pub fn with_valid(grid: GridSpec, values: Vec<f32>, valid: Vec<u8>) -> Result<Self> {
-        let expected = grid.len();
+        let expected = grid.checked_len().ok_or_else(|| {
+            PaloverdeError::Execution(format!("grid shape {:?} overflows cell count", grid.shape))
+        })?;
         if values.len() != expected || valid.len() != expected {
             return Err(PaloverdeError::Execution(format!(
                 "raster buffer length mismatch: values={}, valid={}, expected={expected}",

@@ -5,7 +5,7 @@ use std::fmt;
 
 use thiserror::Error;
 
-use crate::ir::semantic::{DataType, GridSpec, NodeId};
+use crate::ir::semantic::{DataType, GridSpec, Layout, NodeId};
 
 pub type Result<T> = std::result::Result<T, PaloverdeError>;
 
@@ -147,6 +147,18 @@ pub enum ValidationErrorKind {
     DTypeMismatch {
         left: DataType,
         right: DataType,
+        left_name: Option<String>,
+        right_name: Option<String>,
+    },
+
+    #[error(
+        "layout mismatch between {} ({left}) and {} ({right})",
+        format_operand_label(left_name.as_deref(), "left"),
+        format_operand_label(right_name.as_deref(), "right")
+    )]
+    LayoutMismatch {
+        left: Layout,
+        right: Layout,
         left_name: Option<String>,
         right_name: Option<String>,
     },
