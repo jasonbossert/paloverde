@@ -72,8 +72,8 @@ fn eval_raster_scalar_dag_with_sharing_and_nodata() {
         .unwrap()
         .into_raster()
         .unwrap();
-    assert_eq!(out.values, vec![6.25, 25.0, 0.0, 49.0]);
-    assert_eq!(out.valid, Some(vec![1, 1, 0, 1]));
+    assert_eq!(out.as_f32_slice().unwrap(), &[6.25, 25.0, 0.0, 49.0]);
+    assert_eq!(out.valid_mask(), Some(&[1, 1, 0, 1][..]));
 }
 
 #[test]
@@ -161,11 +161,22 @@ fn jit_matches_reference_scalar_and_polymorphic_raster() {
             .unwrap();
 
         assert_eq!(
-            jit_out.valid, ref_out.valid,
+            jit_out.valid_mask(),
+            ref_out.valid_mask(),
             "valid mask mismatch for {shape:?}"
         );
-        let jit_bits: Vec<u32> = jit_out.values.iter().map(|v| v.to_bits()).collect();
-        let ref_bits: Vec<u32> = ref_out.values.iter().map(|v| v.to_bits()).collect();
+        let jit_bits: Vec<u32> = jit_out
+            .as_f32_slice()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let ref_bits: Vec<u32> = ref_out
+            .as_f32_slice()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
         assert_eq!(
             jit_bits, ref_bits,
             "to_bits() parity mismatch for {shape:?}"

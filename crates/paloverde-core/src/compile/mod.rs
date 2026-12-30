@@ -38,6 +38,15 @@ pub struct CompiledPlan {
     pub scalar_fn: Option<ScalarKernelFn>,
 }
 
+impl std::fmt::Debug for CompiledPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledPlan")
+            .field("segments", &self.segment_fns.len())
+            .field("has_scalar_fn", &self.scalar_fn.is_some())
+            .finish()
+    }
+}
+
 // SAFETY: Finalized `JITModule` code pages are immutable and safe to invoke
 // concurrently with per-invocation stack/buffer arguments, and `CompiledPlan`
 // owns `module` exclusively until `Drop` (when no `&CompiledPlan` references remain).

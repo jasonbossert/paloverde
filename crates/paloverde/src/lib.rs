@@ -1,14 +1,27 @@
 //! JIT-compiling geospatial processing engine.
 //!
-//! This is the primary Rust entry point for `paloverde`, re-exporting the core
-//! compiler and execution pipeline from `paloverde-core`.
+//! This is the primary Rust entry point for `paloverde`, re-exporting user-facing
+//! handles, configuration, and error types at the crate root, while keeping
+//! low-level compiler pipeline stages under [`compiler`] and [`ir`].
 
 pub use paloverde_core::{
-    bind, compile, config, error, execute,
-    handle::{Raster, Scalar},
-    ir::{self, semantic::MathMode},
-    lower, optimize, raster,
+    config::{self, BuildConfig, ExecConfig},
+    error::{
+        self, PaloverdeError, Result, SourceSpan, ValidationError, ValidationErrorKind,
+        ValidationReport,
+    },
+    handle::{GridMeta, GridSchema, Raster, Scalar},
+    ir::{
+        self,
+        semantic::{DataType, GridSpec, Layout, MathMode},
+    },
+    raster::{self, RasterBacking, RasterBuffer, RasterView},
 };
+
+/// Low-level compiler pipeline stages (`bind -> optimize -> lower -> compile -> execute`).
+pub mod compiler {
+    pub use paloverde_core::{bind, compile, execute, lower, optimize};
+}
 
 #[cfg(doctest)]
 #[doc = include_str!("../../../docs/reference/rust.md")]

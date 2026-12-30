@@ -50,8 +50,8 @@ impl DataSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RasterBuffer {
     pub grid: GridSpec,
-    pub values: Vec<f32>,
-    pub valid: Option<Vec<u8>>,
+    pub(crate) values: Vec<f32>,
+    pub(crate) valid: Option<Vec<u8>>,
 }
 
 impl RasterBuffer {
@@ -114,6 +114,33 @@ impl RasterBuffer {
         Self::from_vec(grid, values)
     }
 
+    /// Returns the grid metadata for this buffer.
+    #[inline]
+    pub fn grid(&self) -> GridSpec {
+        self.grid
+    }
+
+    /// Returns the underlying `f32` values slice.
+    #[inline]
+    pub fn as_f32_slice(&self) -> Result<&[f32]> {
+        Ok(&self.values)
+    }
+
+    /// Returns the optional explicit validity mask (`1` = valid, `0` = NoData).
+    #[inline]
+    pub fn valid_mask(&self) -> Option<&[u8]> {
+        self.valid.as_deref()
+    }
+
+    /// Returns the number of valid cells in this buffer.
+    #[inline]
+    pub fn valid_count(&self) -> usize {
+        match &self.valid {
+            Some(mask) => mask.iter().filter(|&&b| b != 0).count(),
+            None => self.values.len(),
+        }
+    }
+
     /// Returns a zero-copy borrowed view of this buffer.
     pub fn as_view(&self) -> RasterView<'_> {
         RasterView {
@@ -133,6 +160,15 @@ pub struct RasterView<'a> {
 }
 
 impl RasterView<'_> {
+    /// Returns the number of valid cells in this view.
+    #[inline]
+    pub fn valid_count(&self) -> usize {
+        match self.valid {
+            Some(mask) => mask.iter().filter(|&&b| b != 0).count(),
+            None => self.values.len(),
+        }
+    }
+
     /// Copies this borrowed view into an owned `RasterBuffer`.
     pub fn to_buffer(&self) -> RasterBuffer {
         RasterBuffer {

@@ -45,9 +45,13 @@ def test_data_bound_raster_pipeline_end_to_end() -> None:
 
 def test_data_bound_compute_respects_config_math_mode_and_public_surface() -> None:
     assert set(pv.__all__) == {
+        "ExecutionError",
+        "GridMismatchError",
         "MathMode",
+        "PaloverdeError",
         "Raster",
         "Scalar",
+        "ValidationError",
         "compile",
         "config",
         "exec_config",
@@ -56,12 +60,16 @@ def test_data_bound_compute_respects_config_math_mode_and_public_surface() -> No
     }
 
     arr = np.array([[-0.0, 2.0], [3.0, 4.0]], dtype=np.float32)
-    expr = pv.from_numpy(arr) + 0.0
 
-    with pv.config(math_mode=pv.MathMode.Strict):
-        strict_vals = expr.compute().to_numpy()
-    with pv.config(math_mode=pv.MathMode.Fast):
-        fast_vals = expr.compute().to_numpy()
+    # Build-time config is captured when the expression is constructed and
+    # preserved even when .compute() is called outside the `with pv.config(...)` block.
+    with pv.config(math_mode="strict"):
+        strict_expr = pv.from_numpy(arr) + 0.0
+    with pv.config(math_mode="fast"):
+        fast_expr = pv.from_numpy(arr) + 0.0
+
+    strict_vals = strict_expr.compute().to_numpy()
+    fast_vals = fast_expr.compute().to_numpy()
 
     assert strict_vals[0, 0] == 0.0 and not np.signbit(strict_vals[0, 0])
     assert fast_vals[0, 0] == 0.0 and np.signbit(fast_vals[0, 0])
@@ -124,9 +132,9 @@ def test_fast_mode_and_error_handling() -> None:
         _ = plan.run(rasters={"a": a_f})
 
     # Deferred validation catches unbound symbols.
-    with pytest.raises(ValueError, match="unbound symbol"):
+    with pytest.raises(pv.ValidationError, match="unbound symbol"):
         _ = pv.ir.compile(pv.ir.raster("missing"), rasters={})
 
     # Scalar-only expressions are rejected at compile time.
-    with pytest.raises(ValueError, match="scalar-only"):
+    with pytest.raises(pv.ExecutionError, match="scalar-only"):
         _ = pv.ir.compile(pv.ir.var("x") + 1.0, rasters={}, scalars=["x"])

@@ -24,25 +24,44 @@ class Raster:
     @property
     def shape(self) -> typing.Optional[tuple[builtins.int, builtins.int]]: ...
     @property
+    def rows(self) -> typing.Optional[builtins.int]: ...
+    @property
+    def cols(self) -> typing.Optional[builtins.int]: ...
+    @property
     def dtype(self) -> builtins.str: ...
     @property
     def layout(self) -> builtins.str: ...
     @property
     def is_materialized(self) -> builtins.bool:
         r"""
-        Whether this raster owns a materialized internal buffer (`False` for lazy
-        expressions and zero-copy external views).
+        Whether this raster holds concrete in-memory data (owned buffer or
+        zero-copy external view), vs. a lazy expression.
+        """
+    @property
+    def is_zero_copy(self) -> builtins.bool:
+        r"""
+        Whether this raster is backed by a zero-copy external buffer (e.g. a
+        read-only NumPy array) rather than an owned internal buffer.
         """
     @property
     def name(self) -> typing.Optional[builtins.str]: ...
+    def label(self, name: builtins.str) -> Raster:
+        r"""
+        Return a new handle with the given diagnostic label attached.
+        """
+    def with_name(self, name: builtins.str) -> Raster:
+        r"""
+        Alias for `label(name)`.
+        """
+    def __repr__(self) -> builtins.str: ...
     def validate(self) -> None:
         r"""
         Validate metadata compatibility across all reachable nodes in the DAG.
         """
     def compute(self) -> Raster:
         r"""
-        Compile and execute this lazy raster using the active `config` / `exec_config`,
-        releasing the GIL during computation.
+        Compile and execute this lazy raster using the captured build-time `config`
+        and active `exec_config`, releasing the GIL during computation.
         """
     def to_numpy_parts(self) -> tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.bool_] | None]:
         r"""
@@ -53,15 +72,15 @@ class Raster:
         Return a `float32` NumPy array with invalid cells filled with `nodata`
         (default `NaN`), computing first if lazy.
         """
-    def to_masked_array(self) -> typing.Any:
+    def to_masked_array(self) -> numpy.ma.MaskedArray[typing.Any, numpy.dtype[numpy.float32]]:
         r"""
         Return a `numpy.ma.MaskedArray`, inverting `valid_mask` to NumPy's
         `True = masked` convention. Computes first if lazy.
         """
-    def __add__(self, rhs: typing.Any) -> Raster: ...
-    def __radd__(self, lhs: typing.Any) -> Raster: ...
-    def __mul__(self, rhs: typing.Any) -> Raster: ...
-    def __rmul__(self, lhs: typing.Any) -> Raster: ...
+    def __add__(self, rhs: Raster | Scalar | builtins.float | numpy.number[typing.Any]) -> Raster: ...
+    def __radd__(self, lhs: Scalar | builtins.float | numpy.number[typing.Any]) -> Raster: ...
+    def __mul__(self, rhs: Raster | Scalar | builtins.float | numpy.number[typing.Any]) -> Raster: ...
+    def __rmul__(self, lhs: Scalar | builtins.float | numpy.number[typing.Any]) -> Raster: ...
     def __bool__(self) -> builtins.bool: ...
     def __array__(self, dtype: typing.Optional[typing.Any] = None, copy: typing.Optional[typing.Any] = None) -> typing.Any: ...
 
@@ -78,10 +97,20 @@ class Scalar:
         r"""
         Construct a constant `float32` scalar handle.
         """
+    def __repr__(self) -> builtins.str: ...
+    def compute(self) -> Scalar:
+        r"""
+        Evaluate and return a materialized constant `Scalar` using the captured
+        build-time `config` and active `exec_config`, releasing the GIL.
+        """
     def item(self) -> typing.Optional[builtins.float]:
         r"""
-        Evaluate and return the scalar value using the active `config` / `exec_config`,
-        or `None` if all inputs are `NoData`.
+        Evaluate and return the scalar value using the captured build-time
+        `config` and active `exec_config`, or `None` if all inputs are `NoData`.
+        """
+    def _item_with_mode(self, math_mode: MathMode) -> typing.Optional[builtins.float]:
+        r"""
+        Internal: evaluate using an explicit `MathMode` override (used by `@pv.compile`).
         """
     def __add__(self, rhs: Scalar | builtins.float | numpy.number[typing.Any]) -> Scalar: ...
     def __radd__(self, lhs: typing.Any) -> Scalar: ...

@@ -3,7 +3,10 @@
 use std::ops::{Add, Mul};
 use std::sync::Arc;
 
+use crate::compile::CompiledPlan;
 use crate::error::SourceSpan;
+use crate::handle::Raster;
+use crate::ir::semantic::GridSpec;
 use crate::raster::DataSource;
 
 /// Variable construction helper for a runtime scalar input.
@@ -35,6 +38,15 @@ struct ExprNode {
 #[derive(Debug, Clone)]
 pub struct Expr(Arc<ExprNode>);
 
+/// Deferred invocation of a pre-compiled `CompiledPlan` bound to runtime inputs.
+#[derive(Debug, Clone)]
+pub struct CompiledCall {
+    pub plan: Arc<CompiledPlan>,
+    pub rasters: Vec<(String, Raster)>,
+    pub scalars: Vec<(String, f32)>,
+    pub grid: GridSpec,
+}
+
 /// Core expression node.
 #[derive(Debug, Clone)]
 pub enum ExprKind {
@@ -42,6 +54,7 @@ pub enum ExprKind {
     Var(String),
     Raster(String),
     BoundRaster(DataSource),
+    CompiledCall(Arc<CompiledCall>),
     Add(Expr, Expr),
     Mul(Expr, Expr),
 }

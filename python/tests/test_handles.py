@@ -15,29 +15,38 @@ def test_scalar_constant_arithmetic_and_item() -> None:
     s = pv.Scalar.constant(2.0)
     assert s.dtype == "float32"
     assert s.item() == 2.0
+    assert "Scalar(" in repr(s)
+    assert "2.0" in repr(s)
 
     expr = (2.0 * s + 3.0) * pv.Scalar.constant(4.0)
     assert isinstance(expr, pv.Scalar)
     assert expr.dtype == "float32"
+    assert "lazy=True" in repr(expr)
     assert expr.item() == 28.0
+    mat = expr.compute()
+    assert isinstance(mat, pv.Scalar)
+    assert mat.item() == 28.0
+    assert "28.0" in repr(mat)
 
-    # Scalar.item() respects active pv.config(math_mode=...):
+    # Build-time config is captured at expression construction, not at .item()/.compute():
     # Strict evaluates (-0.0) + 0.0 -> +0.0; Fast folds x + 0.0 -> x (-0.0).
-    signed_zero = pv.Scalar.constant(-0.0) + 0.0
-    with pv.config(math_mode=pv.MathMode.Strict):
-        strict_val = signed_zero.item()
-        assert (
-            strict_val is not None
-            and strict_val == 0.0
-            and math.copysign(1.0, strict_val) == 1.0
-        )
-    with pv.config(math_mode=pv.MathMode.Fast):
-        fast_val = signed_zero.item()
-        assert (
-            fast_val is not None
-            and fast_val == 0.0
-            and math.copysign(1.0, fast_val) == -1.0
-        )
+    with pv.config(math_mode="strict"):
+        strict_zero = pv.Scalar.constant(-0.0) + 0.0
+    with pv.config(math_mode="fast"):
+        fast_zero = pv.Scalar.constant(-0.0) + 0.0
+
+    strict_val = strict_zero.item()
+    assert (
+        strict_val is not None
+        and strict_val == 0.0
+        and math.copysign(1.0, strict_val) == 1.0
+    )
+    fast_val = fast_zero.item()
+    assert (
+        fast_val is not None
+        and fast_val == 0.0
+        and math.copysign(1.0, fast_val) == -1.0
+    )
 
     with pytest.raises(TypeError, match="unsupported operand type"):
         _ = s + "bad"  # ty: ignore[unsupported-operator]
@@ -53,12 +62,20 @@ def test_from_numpy_arithmetic_compute_and_exports() -> None:
 
     assert isinstance(dem, pv.Raster)
     assert dem.shape == (2, 2)
+    assert dem.rows == 2
+    assert dem.cols == 2
     assert dem.dtype == "float32"
     assert dem.is_materialized
+    assert not dem.is_zero_copy
     assert dem.name == "dem"
+    assert 'name="dem"' in repr(dem)
+    assert "valid=3/4" in repr(dem)
 
-    shared = dem * 2.0 + bias
-    expr = shared * shared
+    shared = (dem * 2.0 + bias).label("shared")
+    assert shared.name == "shared"
+    assert "lazy=True" in repr(shared)
+    expr = (shared * shared).with_name("squared")
+    assert expr.name == "squared"
     assert not expr.is_materialized
 
     with pytest.raises(TypeError, match="truth value"):
@@ -70,6 +87,14 @@ def test_from_numpy_arithmetic_compute_and_exports() -> None:
     out = expr.compute()
     assert out.is_materialized
     assert out.shape == (2, 2)
+
+    # Materialized Raster supports np.asarray() (filling NoData with NaN).
+    as_arr = np.asarray(out)
+    assert as_arr.dtype == np.float32
+    assert np.isnan(as_arr[1, 0])
+    np.testing.assert_array_equal(
+        as_arr[dem_mask], np.array([6.25, 25.0, 49.0], dtype=np.float32)
+    )
 
     vals, valid = out.to_numpy_parts()
     assert vals.dtype == np.float32
@@ -103,14 +128,16 @@ def test_masked_array_round_trip_and_fortran_copy() -> None:
 
 
 def test_from_numpy_validation_and_mismatch() -> None:
-    a = pv.from_numpy(np.ones((2, 2), dtype=np.float32))
-    b = pv.from_numpy(np.ones((3, 2), dtype=np.float32))
+    a = pv.from_numpy(np.ones((2, 2), dtype=np.float32), name="dem")
+    b = pv.from_numpy(np.ones((3, 2), dtype=np.float32), name="bias")
 
-    bad = a + b
-    with pytest.raises(ValueError, match="mismatch"):
-        bad.validate()
-    with pytest.raises(ValueError, match="mismatch"):
-        bad.compute()
+    # Python operators fail fast with structured GridMismatchError naming both operands.
+    with pytest.raises(pv.GridMismatchError, match="'dem'.*'bias'") as exc:
+        _ = a + b
+    assert isinstance(exc.value, pv.ValidationError)
+    assert isinstance(exc.value, pv.PaloverdeError)
+    assert "test_handles.py:" in str(exc.value)
+    assert "crates/paloverde-python" not in str(exc.value)
 
     with pytest.raises(ValueError, match="2D"):
         pv.from_numpy(np.ones((4,), dtype=np.float32))
@@ -131,7 +158,8 @@ def test_from_numpy_zero_copy_modes() -> None:
     ro.setflags(write=False)
 
     r_auto = pv.from_numpy(ro, copy="auto", name="ro_auto")
-    assert not r_auto.is_materialized
+    assert r_auto.is_materialized
+    assert r_auto.is_zero_copy
     assert r_auto.shape == (2, 2)
     assert r_auto.name == "ro_auto"
     np.testing.assert_array_equal((r_auto * 2.0).to_numpy(), ro * 2.0)
@@ -141,7 +169,8 @@ def test_from_numpy_zero_copy_modes() -> None:
         valid_mask=np.array([[True, False], [True, True]], dtype=bool),
         copy=False,
     )
-    assert not r_nocopy.is_materialized
+    assert r_nocopy.is_materialized
+    assert r_nocopy.is_zero_copy
     vals, valid = r_nocopy.to_numpy_parts()
     assert valid is not None
     np.testing.assert_array_equal(vals, ro)
@@ -154,17 +183,18 @@ def test_from_numpy_zero_copy_modes() -> None:
     # copy=True forces an owned materialized copy even for read-only C-contiguous inputs.
     r_copy = pv.from_numpy(ro, copy=True)
     assert r_copy.is_materialized
+    assert not r_copy.is_zero_copy
 
     # Writable or Fortran-order arrays fall back to copying under copy="auto",
     # and fail loudly under copy=False.
     rw = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
-    assert pv.from_numpy(rw, copy="auto").is_materialized
+    assert not pv.from_numpy(rw, copy="auto").is_zero_copy
     with pytest.raises(ValueError, match="setflags"):
         pv.from_numpy(rw, copy=False)
 
     f_ro = np.asfortranarray(ro)
     f_ro.setflags(write=False)
-    assert pv.from_numpy(f_ro, copy="auto").is_materialized
+    assert not pv.from_numpy(f_ro, copy="auto").is_zero_copy
     with pytest.raises(ValueError, match="C-contiguous"):
         pv.from_numpy(f_ro, copy=False)
 
@@ -176,7 +206,7 @@ def test_from_numpy_zero_copy_base_mutability() -> None:
     ro_view_of_rw.setflags(write=False)
 
     r_view_auto = pv.from_numpy(ro_view_of_rw, copy="auto")
-    assert r_view_auto.is_materialized
+    assert not r_view_auto.is_zero_copy
     base[0, 0] = 999.0
     np.testing.assert_array_equal(
         r_view_auto.to_numpy(), np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
@@ -188,8 +218,8 @@ def test_from_numpy_zero_copy_base_mutability() -> None:
     ro_base = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
     ro_base.setflags(write=False)
     ro_view = ro_base[:]
-    assert not pv.from_numpy(ro_view, copy="auto").is_materialized
-    assert not pv.from_numpy(ro_view, copy=False).is_materialized
+    assert pv.from_numpy(ro_view, copy="auto").is_zero_copy
+    assert pv.from_numpy(ro_view, copy=False).is_zero_copy
 
 
 def test_from_numpy_zero_copy_alignment_strides_and_dtype() -> None:
@@ -199,7 +229,7 @@ def test_from_numpy_zero_copy_alignment_strides_and_dtype() -> None:
     unaligned = raw_nd[1:].view(np.float32).reshape(2, 2)
     assert unaligned.flags.c_contiguous
     assert not unaligned.flags.aligned
-    assert pv.from_numpy(unaligned, copy="auto").is_materialized
+    assert not pv.from_numpy(unaligned, copy="auto").is_zero_copy
     with pytest.raises(ValueError, match="aligned"):
         pv.from_numpy(unaligned, copy=False)
 
@@ -207,7 +237,7 @@ def test_from_numpy_zero_copy_alignment_strides_and_dtype() -> None:
     big = np.arange(16, dtype=np.float32).reshape(4, 4)
     big.setflags(write=False)
     strided = big[::2, ::2]
-    assert pv.from_numpy(strided, copy="auto").is_materialized
+    assert not pv.from_numpy(strided, copy="auto").is_zero_copy
     with pytest.raises(ValueError, match="C-contiguous"):
         pv.from_numpy(strided, copy=False)
 
@@ -217,6 +247,7 @@ def test_from_numpy_zero_copy_alignment_strides_and_dtype() -> None:
         arr.setflags(write=False)
         r = pv.from_numpy(arr, copy="auto")
         assert r.is_materialized
+        assert not r.is_zero_copy
         assert r.dtype == "float32"
         np.testing.assert_array_equal(
             r.to_numpy(), np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
@@ -261,39 +292,29 @@ def test_from_numpy_invalid_arguments_and_external_leaf_guards() -> None:
     with pytest.raises(TypeError, match="lazy Raster"):
         pv.from_numpy(r_nomask * 2.0)
 
-    # Zero-copy external leaves are treated as concrete by __array__ and compute().
+    # Zero-copy external leaves are concrete: __array__ succeeds and compute() is a no-op.
     r_ext = pv.from_numpy(ro_base, copy=False)
-    with pytest.raises(TypeError, match=r"to_numpy\(\)"):
-        np.asarray(r_ext)
+    np.testing.assert_array_equal(np.asarray(r_ext), ro_base)
     with pytest.raises(TypeError, match="lazy Raster"):
         np.asarray(r_ext * 2.0)
     r_ext_mat = r_ext.compute()
     assert r_ext_mat.is_materialized
+    assert r_ext_mat.is_zero_copy
     np.testing.assert_array_equal(r_ext_mat.to_numpy(), ro_base)
 
 
-def test_python_caller_spans_and_error_tainting() -> None:
-    a = pv.from_numpy(np.ones((2, 2), dtype=np.float32))
-    b = pv.from_numpy(np.ones((3, 2), dtype=np.float32))
-    c = pv.from_numpy(np.ones((1, 4), dtype=np.float32))
+def test_python_caller_spans_and_fail_fast_validation() -> None:
+    a = pv.from_numpy(np.ones((2, 2), dtype=np.float32), name="a")
+    b = pv.from_numpy(np.ones((3, 2), dtype=np.float32), name="b")
 
-    bad1 = a + b
-    bad2 = bad1 * 2.0 + c
-
-    with pytest.raises(ValueError) as val_exc:
-        bad2.validate()
-    val_msg = str(val_exc.value)
-    assert "validation failed with 2 error(s):" in val_msg
-    assert "test_handles.py:" in val_msg
-    assert "crates/paloverde-python" not in val_msg
-
-    with pytest.raises(ValueError) as comp_exc:
-        bad2.compute()
-    comp_msg = str(comp_exc.value)
-    assert comp_msg.startswith("validation failed with 1 error(s):")
-    assert "validation failed: validation failed" not in comp_msg
-    assert "test_handles.py:" in comp_msg
-    assert "crates/paloverde-python" not in comp_msg
+    with pytest.raises(pv.GridMismatchError) as exc:
+        _ = a + b
+    msg = str(exc.value)
+    assert msg.startswith("validation failed: grid mismatch between 'a'")
+    assert "'b'" in msg
+    assert "validation failed: validation failed" not in msg
+    assert "test_handles.py:" in msg
+    assert "crates/paloverde-python" not in msg
 
 
 def test_numpy_scalar_interop_not_implemented_and_array_kwargs() -> None:
@@ -337,8 +358,7 @@ def test_numpy_scalar_interop_not_implemented_and_array_kwargs() -> None:
     with pytest.raises(TypeError, match="unsupported operand type"):
         _ = pv.ir.raster("x") + True
 
-    # NumPy 2.x __array__(dtype=..., copy=...) kwargs reach the intended guard errors.
+    # NumPy 2.x __array__(dtype=..., copy=...) kwargs: lazy fails, materialized succeeds.
     with pytest.raises(TypeError, match="lazy Raster"):
         np.array(r * 2.0, dtype=np.float32, copy=True)
-    with pytest.raises(TypeError, match=r"to_numpy\(\)"):
-        np.array(r, dtype=np.float32, copy=False)
+    np.testing.assert_array_equal(np.array(r, dtype=np.float64), arr.astype(np.float64))
