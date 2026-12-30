@@ -12,7 +12,6 @@ mod numpy_io;
 mod plan;
 
 use paloverde::error::{PaloverdeError as CoreError, ValidationErrorKind};
-use paloverde::ir::semantic::{DataType, Layout};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -73,21 +72,6 @@ pub(crate) fn extract_f32_non_bool(obj: &Bound<'_, PyAny>) -> Option<f32> {
         return None;
     }
     obj.extract::<f32>().ok()
-}
-
-pub(crate) fn dtype_name(dtype: DataType) -> &'static str {
-    match dtype {
-        DataType::F32 => "float32",
-    }
-}
-
-pub(crate) fn layout_name(layout: Layout) -> String {
-    match layout {
-        Layout::RowMajor => "row_major".to_owned(),
-        Layout::Tiled {
-            shape: (rows, cols),
-        } => format!("tiled:{rows}x{cols}"),
-    }
 }
 
 #[pymodule]

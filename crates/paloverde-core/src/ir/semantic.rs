@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use crate::error::{Result, ValidationError, ValidationErrorKind, ValidationReport};
+use crate::ir::BinOp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Layout {
@@ -27,17 +28,21 @@ pub enum DataType {
     F32,
 }
 
-impl fmt::Display for DataType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl DataType {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            DataType::F32 => write!(f, "float32"),
+            DataType::F32 => "float32",
         }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, DataType::F32)
     }
 }
 
-impl DataType {
-    pub fn is_float(self) -> bool {
-        matches!(self, DataType::F32)
+impl fmt::Display for DataType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -143,14 +148,13 @@ impl fmt::Display for NodeId {
 pub enum ScalarOp {
     ConstF32(f32),
     /// Named runtime scalar input (e.g. `var("scale")`).
-    ScalarInput {
+    Input {
         name: String,
         dtype: DataType,
     },
     /// Positional cell input inside a `RasterOp::Map` body, indexing into `Map::inputs`.
     CellParam(usize),
-    Add(NodeId, NodeId),
-    Mul(NodeId, NodeId),
+    Binary(BinOp, NodeId, NodeId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -195,10 +199,9 @@ impl GraphNode {
             GraphNode::Raster(RasterOp::Input { grid, .. })
             | GraphNode::Raster(RasterOp::Map { grid, .. }) => grid.data_type,
             GraphNode::Scalar(ScalarOp::ConstF32(_)) => DataType::F32,
-            GraphNode::Scalar(ScalarOp::ScalarInput { dtype, .. }) => *dtype,
+            GraphNode::Scalar(ScalarOp::Input { dtype, .. }) => *dtype,
             GraphNode::Scalar(ScalarOp::CellParam(_))
-            | GraphNode::Scalar(ScalarOp::Add(_, _))
-            | GraphNode::Scalar(ScalarOp::Mul(_, _)) => DataType::F32,
+            | GraphNode::Scalar(ScalarOp::Binary(_, _, _)) => DataType::F32,
         }
     }
 }
@@ -298,10 +301,9 @@ impl Graph {
                     stack.push(*body);
                 }
                 GraphNode::Scalar(ScalarOp::ConstF32(_))
-                | GraphNode::Scalar(ScalarOp::ScalarInput { .. })
+                | GraphNode::Scalar(ScalarOp::Input { .. })
                 | GraphNode::Scalar(ScalarOp::CellParam(_)) => {}
-                GraphNode::Scalar(ScalarOp::Add(lhs, rhs))
-                | GraphNode::Scalar(ScalarOp::Mul(lhs, rhs)) => {
+                GraphNode::Scalar(ScalarOp::Binary(_, lhs, rhs)) => {
                     stack.push(*lhs);
                     stack.push(*rhs);
                 }

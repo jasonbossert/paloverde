@@ -8,7 +8,7 @@ use cranelift_module::{FuncId, Module};
 use crate::error::{PaloverdeError, Result};
 use crate::ir::physical::KernelOp;
 
-use super::helpers::compile_local_fn;
+use super::helpers::{compile_local_fn, get_ssa};
 
 pub(super) fn compile_scalar_kernel(
     module: &mut JITModule,
@@ -33,12 +33,7 @@ pub(super) fn compile_scalar_kernel(
                 ))
             })?;
 
-            let out = *ssa.get(result_op).ok_or_else(|| {
-                PaloverdeError::Compile(format!(
-                    "scalar result SSA index {result_op} out of bounds (ops={})",
-                    ssa.len()
-                ))
-            })?;
+            let out = get_ssa(&ssa, result_op, "scalar result")?;
             cx.return_(&[out]);
             Ok(())
         },

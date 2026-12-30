@@ -233,12 +233,13 @@ fn execute_compiled_rejects_mismatched_slice_len_and_tiled_layout() {
 
 #[test]
 fn eval_reference_handles_deep_shared_scalar_dag_in_linear_time() {
+    use paloverde_core::ir::BinOp;
     use paloverde_core::ir::semantic::{Graph, ScalarOp};
 
     let mut graph = Graph::new();
     let mut cur = graph.push_scalar(ScalarOp::ConstF32(1.0));
     for _ in 0..40 {
-        cur = graph.push_scalar(ScalarOp::Add(cur, cur));
+        cur = graph.push_scalar(ScalarOp::Binary(BinOp::Add, cur, cur));
     }
     graph.root = Some(cur);
 

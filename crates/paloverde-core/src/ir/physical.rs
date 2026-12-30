@@ -1,5 +1,6 @@
 //! Physical IR: scheduled execution segments, buffer roles, and SSA kernel ops.
 
+use crate::ir::BinOp;
 use crate::ir::semantic::{GridSpec, MathMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,8 +31,7 @@ pub enum KernelOp {
     ScalarInput(usize),
     /// Load current cell from `JitSegment::inputs[buf_idx]`.
     LoadCell(usize),
-    Add(usize, usize),
-    Mul(usize, usize),
+    Binary(BinOp, usize, usize),
 }
 
 /// A fused pointwise kernel segment compiled to native code.

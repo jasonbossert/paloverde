@@ -10,9 +10,28 @@ use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 
 use crate::error::{PaloverdeError, Result};
+use crate::ir::BinOp;
 use crate::ir::physical::KernelOp;
 
 use super::BufferDesc;
+
+/// Looks up a previously emitted SSA `Value` by index, returning a compile error if out of bounds.
+pub(super) fn get_ssa(ssa: &[Value], idx: usize, label: &str) -> Result<Value> {
+    ssa.get(idx).copied().ok_or_else(|| {
+        PaloverdeError::Compile(format!(
+            "{label} SSA index {idx} out of bounds (ops={})",
+            ssa.len()
+        ))
+    })
+}
+
+fn desc_field_offset(base: usize, field_off: usize, field: &str, idx: usize) -> Result<i32> {
+    base.checked_add(field_off)
+        .and_then(|o| i32::try_from(o).ok())
+        .ok_or_else(|| {
+            PaloverdeError::Compile(format!("BufferDesc {field} offset overflow at {idx}"))
+        })
+}
 
 /// Per-function Cranelift codegen context wrapping `FunctionBuilder` and target config.
 pub(super) struct KernelCx<'a> {
@@ -178,7 +197,7 @@ impl<'a> KernelCx<'a> {
         mut load_cell: impl FnMut(&mut Self, usize) -> Result<Value>,
     ) -> Result<Vec<Value>> {
         let mut ssa = Vec::with_capacity(ops.len());
-        for (op_idx, op) in ops.iter().enumerate() {
+        for op in ops {
             let val = match op {
                 KernelOp::ConstF32(v) => self.bcx.ins().f32const(*v),
                 KernelOp::ScalarInput(idx) => *scalar_vals.get(*idx).ok_or_else(|| {
@@ -188,31 +207,13 @@ impl<'a> KernelCx<'a> {
                     ))
                 })?,
                 KernelOp::LoadCell(k) => load_cell(self, *k)?,
-                KernelOp::Add(l, r) => {
-                    let lv = *ssa.get(*l).ok_or_else(|| {
-                        PaloverdeError::Compile(format!(
-                            "KernelOp::Add lhs {l} out of bounds at op {op_idx}"
-                        ))
-                    })?;
-                    let rv = *ssa.get(*r).ok_or_else(|| {
-                        PaloverdeError::Compile(format!(
-                            "KernelOp::Add rhs {r} out of bounds at op {op_idx}"
-                        ))
-                    })?;
-                    self.bcx.ins().fadd(lv, rv)
-                }
-                KernelOp::Mul(l, r) => {
-                    let lv = *ssa.get(*l).ok_or_else(|| {
-                        PaloverdeError::Compile(format!(
-                            "KernelOp::Mul lhs {l} out of bounds at op {op_idx}"
-                        ))
-                    })?;
-                    let rv = *ssa.get(*r).ok_or_else(|| {
-                        PaloverdeError::Compile(format!(
-                            "KernelOp::Mul rhs {r} out of bounds at op {op_idx}"
-                        ))
-                    })?;
-                    self.bcx.ins().fmul(lv, rv)
+                KernelOp::Binary(op, l, r) => {
+                    let lv = get_ssa(&ssa, *l, "KernelOp::Binary lhs")?;
+                    let rv = get_ssa(&ssa, *r, "KernelOp::Binary rhs")?;
+                    match op {
+                        BinOp::Add => self.bcx.ins().fadd(lv, rv),
+                        BinOp::Mul => self.bcx.ins().fmul(lv, rv),
+                    }
                 }
             };
             ssa.push(val);
@@ -293,24 +294,9 @@ impl HoistedBuffer {
             let base = k.checked_mul(desc_size).ok_or_else(|| {
                 PaloverdeError::Compile(format!("BufferDesc offset overflow at index {k}"))
             })?;
-            let vals_byte_off = base
-                .checked_add(vals_off)
-                .and_then(|o| i32::try_from(o).ok())
-                .ok_or_else(|| {
-                    PaloverdeError::Compile(format!("BufferDesc vals offset overflow at {k}"))
-                })?;
-            let valid_byte_off = base
-                .checked_add(valid_off)
-                .and_then(|o| i32::try_from(o).ok())
-                .ok_or_else(|| {
-                    PaloverdeError::Compile(format!("BufferDesc valid offset overflow at {k}"))
-                })?;
-            let stride_byte_off = base
-                .checked_add(stride_off)
-                .and_then(|o| i32::try_from(o).ok())
-                .ok_or_else(|| {
-                    PaloverdeError::Compile(format!("BufferDesc stride offset overflow at {k}"))
-                })?;
+            let vals_byte_off = desc_field_offset(base, vals_off, "vals", k)?;
+            let valid_byte_off = desc_field_offset(base, valid_off, "valid", k)?;
+            let stride_byte_off = desc_field_offset(base, stride_off, "stride", k)?;
 
             let vals = cx
                 .bcx

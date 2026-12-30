@@ -178,7 +178,7 @@ impl<'a> ReferenceInterpreter<'a> {
 
         let val = match op {
             ScalarOp::ConstF32(v) => *v,
-            ScalarOp::ScalarInput { name, .. } => match self.inputs.get(name) {
+            ScalarOp::Input { name, .. } => match self.inputs.get(name) {
                 Some(RuntimeValue::ScalarF32(v)) => *v,
                 _ => {
                     return Err(PaloverdeError::Execution(format!(
@@ -196,11 +196,10 @@ impl<'a> ReferenceInterpreter<'a> {
                     PaloverdeError::Execution(format!("CellParam({idx}) out of bounds"))
                 })?
             }
-            ScalarOp::Add(lhs, rhs) => {
-                self.eval_scalar(*lhs, params, memo)? + self.eval_scalar(*rhs, params, memo)?
-            }
-            ScalarOp::Mul(lhs, rhs) => {
-                self.eval_scalar(*lhs, params, memo)? * self.eval_scalar(*rhs, params, memo)?
+            ScalarOp::Binary(op, lhs, rhs) => {
+                let l = self.eval_scalar(*lhs, params, memo)?;
+                let r = self.eval_scalar(*rhs, params, memo)?;
+                op.eval_f32(l, r)
             }
         };
 

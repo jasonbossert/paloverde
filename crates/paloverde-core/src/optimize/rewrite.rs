@@ -1,7 +1,8 @@
-//! Hash-consed DAG rewriting (GVN, DCE, identity-map elimination, and guarded `Fast` folds).
+//! Hash-consed DAG rewriting (GVN, DCE, constant folding, identity-map elimination, and guarded `Fast` folds).
 
 use std::collections::HashMap;
 
+use crate::ir::BinOp;
 use crate::ir::semantic::{
     DataType, Graph, GraphNode, GridSpec, MathMode, NodeId, RasterOp, ScalarOp,
 };
@@ -14,8 +15,7 @@ enum NodeKey {
     ConstF32(u32),
     ScalarInput(String, DataType),
     CellParam(usize),
-    Add(NodeId, NodeId),
-    Mul(NodeId, NodeId),
+    Binary(BinOp, NodeId, NodeId),
     RasterInput(String, GridSpec),
     RasterMap {
         inputs: Vec<NodeId>,
@@ -28,12 +28,11 @@ impl From<&GraphNode> for NodeKey {
     fn from(node: &GraphNode) -> Self {
         match node {
             GraphNode::Scalar(ScalarOp::ConstF32(v)) => Self::ConstF32(v.to_bits()),
-            GraphNode::Scalar(ScalarOp::ScalarInput { name, dtype }) => {
+            GraphNode::Scalar(ScalarOp::Input { name, dtype }) => {
                 Self::ScalarInput(name.clone(), *dtype)
             }
             GraphNode::Scalar(ScalarOp::CellParam(idx)) => Self::CellParam(*idx),
-            GraphNode::Scalar(ScalarOp::Add(l, r)) => Self::Add(*l, *r),
-            GraphNode::Scalar(ScalarOp::Mul(l, r)) => Self::Mul(*l, *r),
+            GraphNode::Scalar(ScalarOp::Binary(op, l, r)) => Self::Binary(*op, *l, *r),
             GraphNode::Raster(RasterOp::Input { name, grid }) => {
                 Self::RasterInput(name.clone(), *grid)
             }
@@ -104,10 +103,27 @@ impl<'a> Rewriter<'a> {
         }
     }
 
+    fn const_val(&self, id: NodeId) -> Option<f32> {
+        match self.builder.get(id) {
+            Some(GraphNode::Scalar(ScalarOp::ConstF32(v))) => Some(*v),
+            _ => None,
+        }
+    }
+
     fn is_const(&self, id: NodeId, target: f32) -> bool {
-        matches!(
-            self.builder.get(id),
-            Some(GraphNode::Scalar(ScalarOp::ConstF32(v))) if *v == target
+        self.const_val(id) == Some(target)
+    }
+
+    /// Exact IEEE-754 constant folding for `Binary(op, ConstF32(a), ConstF32(b))`.
+    ///
+    /// Valid in both `Strict` and `Fast` modes: preserves bit-exact parity with
+    /// `eval_reference` (including `-0.0`, `NaN`, `Inf`, and overflow).
+    fn try_fold_const(&mut self, op: BinOp, new_l: NodeId, new_r: NodeId) -> Option<NodeId> {
+        let (a, b) = (self.const_val(new_l)?, self.const_val(new_r)?);
+        let folded = op.eval_f32(a, b);
+        Some(
+            self.builder
+                .intern(GraphNode::Scalar(ScalarOp::ConstF32(folded))),
         )
     }
 
@@ -201,32 +217,25 @@ impl<'a> Rewriter<'a> {
 
         let out_id = match node {
             GraphNode::Scalar(
-                ScalarOp::ConstF32(_) | ScalarOp::ScalarInput { .. } | ScalarOp::CellParam(_),
+                ScalarOp::ConstF32(_) | ScalarOp::Input { .. } | ScalarOp::CellParam(_),
             ) => self.builder.intern(node.clone()),
-            GraphNode::Scalar(ScalarOp::Add(src_l, src_r)) => {
+            GraphNode::Scalar(ScalarOp::Binary(op, src_l, src_r)) => {
                 let new_l = self.rewrite_scalar(*src_l, map_inputs, scalar_memo);
                 let new_r = self.rewrite_scalar(*src_r, map_inputs, scalar_memo);
 
-                if let Some(folded) = self.try_fold_add(new_l, new_r) {
-                    self.applied_rewrite = true;
-                    folded
-                } else {
-                    self.builder
-                        .intern(GraphNode::Scalar(ScalarOp::Add(new_l, new_r)))
+                let folded = match op {
+                    BinOp::Add => self.try_fold_add(new_l, new_r),
+                    BinOp::Mul => {
+                        self.try_fold_mul(*src_l, *src_r, new_l, new_r, out_dt, map_inputs)
+                    }
                 }
-            }
-            GraphNode::Scalar(ScalarOp::Mul(src_l, src_r)) => {
-                let new_l = self.rewrite_scalar(*src_l, map_inputs, scalar_memo);
-                let new_r = self.rewrite_scalar(*src_r, map_inputs, scalar_memo);
-
-                if let Some(folded) =
-                    self.try_fold_mul(*src_l, *src_r, new_l, new_r, out_dt, map_inputs)
-                {
+                .or_else(|| self.try_fold_const(*op, new_l, new_r));
+                if let Some(folded) = folded {
                     self.applied_rewrite = true;
                     folded
                 } else {
                     self.builder
-                        .intern(GraphNode::Scalar(ScalarOp::Mul(new_l, new_r)))
+                        .intern(GraphNode::Scalar(ScalarOp::Binary(*op, new_l, new_r)))
                 }
             }
             GraphNode::Raster(_) => unreachable!("scalar body cannot reference raster node"),

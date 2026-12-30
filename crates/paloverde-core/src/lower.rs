@@ -199,7 +199,7 @@ impl<'a> KernelBuilder<'a> {
 
         let ssa = match op {
             ScalarOp::ConstF32(v) => self.push_op(KernelOp::ConstF32(*v)),
-            ScalarOp::ScalarInput { name, .. } => {
+            ScalarOp::Input { name, .. } => {
                 let s_idx = if let Some(&idx) = self.scalar_idx_by_name.get(name) {
                     idx
                 } else {
@@ -215,15 +215,10 @@ impl<'a> KernelBuilder<'a> {
                     "CellParam({p_idx}) out of bounds during lowering"
                 ))
             })?,
-            ScalarOp::Add(lhs, rhs) => {
+            ScalarOp::Binary(op, lhs, rhs) => {
                 let l = self.lower_scalar_inner(*lhs, params, local_memo)?;
                 let r = self.lower_scalar_inner(*rhs, params, local_memo)?;
-                self.push_op(KernelOp::Add(l, r))
-            }
-            ScalarOp::Mul(lhs, rhs) => {
-                let l = self.lower_scalar_inner(*lhs, params, local_memo)?;
-                let r = self.lower_scalar_inner(*rhs, params, local_memo)?;
-                self.push_op(KernelOp::Mul(l, r))
+                self.push_op(KernelOp::Binary(*op, l, r))
             }
         };
 
