@@ -9,7 +9,7 @@ use cranelift_module::{FuncId, Module};
 use crate::error::{PaloverdeError, Result};
 use crate::ir::physical::{BufferId, JitSegment};
 
-use super::helpers::{HoistedBuffer, KernelCx, compile_local_fn};
+use super::helpers::{HoistedBuffer, KernelCx, compile_local_fn, get_ssa};
 
 pub(super) fn compile_raster_segment(
     module: &mut JITModule,
@@ -107,12 +107,7 @@ fn store_masked_outputs(
     let is_valid_bool = cx.bcx.ins().icmp(IntCC::NotEqual, all_valid, zero_i8);
 
     for (m, &(_, out_ssa)) in outputs.iter().enumerate() {
-        let out_val = *ssa.get(out_ssa).ok_or_else(|| {
-            PaloverdeError::Compile(format!(
-                "segment output SSA index {out_ssa} out of bounds (ops={})",
-                ssa.len()
-            ))
-        })?;
+        let out_val = get_ssa(ssa, out_ssa, "segment output")?;
         let masked_val = cx.bcx.ins().select(is_valid_bool, out_val, zero_f32);
         out_bufs[m].store_f32(cx, out_row_bases[m], col, masked_val);
 

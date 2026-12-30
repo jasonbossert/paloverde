@@ -1,4 +1,4 @@
-//! Hash-consed DAG rewriting (GVN, DCE, identity-map elimination, and guarded `Fast` folds).
+//! Hash-consed DAG rewriting (GVN, DCE, constant folding, identity-map elimination, and guarded `Fast` folds).
 
 use std::collections::HashMap;
 
@@ -103,10 +103,27 @@ impl<'a> Rewriter<'a> {
         }
     }
 
+    fn const_val(&self, id: NodeId) -> Option<f32> {
+        match self.builder.get(id) {
+            Some(GraphNode::Scalar(ScalarOp::ConstF32(v))) => Some(*v),
+            _ => None,
+        }
+    }
+
     fn is_const(&self, id: NodeId, target: f32) -> bool {
-        matches!(
-            self.builder.get(id),
-            Some(GraphNode::Scalar(ScalarOp::ConstF32(v))) if *v == target
+        self.const_val(id) == Some(target)
+    }
+
+    /// Exact IEEE-754 constant folding for `Binary(op, ConstF32(a), ConstF32(b))`.
+    ///
+    /// Valid in both `Strict` and `Fast` modes: preserves bit-exact parity with
+    /// `eval_reference` (including `-0.0`, `NaN`, `Inf`, and overflow).
+    fn try_fold_const(&mut self, op: BinOp, new_l: NodeId, new_r: NodeId) -> Option<NodeId> {
+        let (a, b) = (self.const_val(new_l)?, self.const_val(new_r)?);
+        let folded = op.eval_f32(a, b);
+        Some(
+            self.builder
+                .intern(GraphNode::Scalar(ScalarOp::ConstF32(folded))),
         )
     }
 
@@ -211,7 +228,8 @@ impl<'a> Rewriter<'a> {
                     BinOp::Mul => {
                         self.try_fold_mul(*src_l, *src_r, new_l, new_r, out_dt, map_inputs)
                     }
-                };
+                }
+                .or_else(|| self.try_fold_const(*op, new_l, new_r));
                 if let Some(folded) = folded {
                     self.applied_rewrite = true;
                     folded

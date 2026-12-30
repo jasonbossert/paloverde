@@ -68,19 +68,15 @@ impl NodeMeta {
         }
     }
 
-    fn add(self, rhs: Self) -> Self {
+    fn binary(self, op: BinOp, rhs: Self) -> Self {
+        let range = self.range.zip(rhs.range).and_then(|(l, r)| match op {
+            BinOp::Add => l.add(r),
+            BinOp::Mul => l.mul(r),
+        });
         Self {
             dtype: self.dtype,
             nodata_free: self.nodata_free && rhs.nodata_free,
-            range: self.range.zip(rhs.range).and_then(|(l, r)| l.add(r)),
-        }
-    }
-
-    fn mul(self, rhs: Self) -> Self {
-        Self {
-            dtype: self.dtype,
-            nodata_free: self.nodata_free && rhs.nodata_free,
-            range: self.range.zip(rhs.range).and_then(|(l, r)| l.mul(r)),
+            range,
         }
     }
 
@@ -95,6 +91,19 @@ fn lookup(meta: &[NodeMeta], id: NodeId, fallback_dt: DataType) -> NodeMeta {
         .unwrap_or_else(|| NodeMeta::unknown(fallback_dt))
 }
 
+fn eval_scalar_op(
+    op: &ScalarOp,
+    mut eval_child: impl FnMut(NodeId) -> NodeMeta,
+    eval_cell_param: impl FnOnce(usize) -> NodeMeta,
+) -> NodeMeta {
+    match op {
+        ScalarOp::ConstF32(v) => NodeMeta::const_f32(*v),
+        ScalarOp::Input { dtype, .. } => NodeMeta::unknown(*dtype),
+        ScalarOp::CellParam(idx) => eval_cell_param(*idx),
+        ScalarOp::Binary(binop, l, r) => eval_child(*l).binary(*binop, eval_child(*r)),
+    }
+}
+
 /// Bottom-up metadata analysis over `graph`.
 ///
 /// Unknown inputs default conservatively to `nodata_free = false` and
@@ -103,15 +112,11 @@ pub(crate) fn compute_meta(graph: &Graph) -> Vec<NodeMeta> {
     let mut meta = Vec::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
         let m = match node {
-            GraphNode::Scalar(ScalarOp::ConstF32(v)) => NodeMeta::const_f32(*v),
-            GraphNode::Scalar(ScalarOp::Input { dtype, .. }) => NodeMeta::unknown(*dtype),
-            GraphNode::Scalar(ScalarOp::CellParam(_)) => NodeMeta::unknown(DataType::F32),
-            GraphNode::Scalar(ScalarOp::Binary(BinOp::Add, l, r)) => {
-                lookup(&meta, *l, DataType::F32).add(lookup(&meta, *r, DataType::F32))
-            }
-            GraphNode::Scalar(ScalarOp::Binary(BinOp::Mul, l, r)) => {
-                lookup(&meta, *l, DataType::F32).mul(lookup(&meta, *r, DataType::F32))
-            }
+            GraphNode::Scalar(op) => eval_scalar_op(
+                op,
+                |id| lookup(&meta, id, DataType::F32),
+                |_| NodeMeta::unknown(DataType::F32),
+            ),
             GraphNode::Raster(RasterOp::Input { grid, .. }) => NodeMeta::unknown(grid.data_type),
             GraphNode::Raster(RasterOp::Map { inputs, body, grid }) => {
                 eval_scalar_meta(graph, *body, inputs, &meta, grid.data_type)
@@ -150,23 +155,17 @@ fn eval_map_body_meta(
     }
 
     let result = match graph.get(id) {
-        Some(GraphNode::Scalar(ScalarOp::ConstF32(v))) => NodeMeta::const_f32(*v),
-        Some(GraphNode::Scalar(ScalarOp::Input { dtype, .. })) => NodeMeta::unknown(*dtype),
-        Some(GraphNode::Scalar(ScalarOp::CellParam(idx))) => map_inputs
-            .get(*idx)
-            .and_then(|in_id| graph_meta.get(in_id.0))
-            .copied()
-            .unwrap_or_else(|| NodeMeta::unknown(fallback_dt)),
-        Some(GraphNode::Scalar(ScalarOp::Binary(BinOp::Add, l, r))) => {
-            let lm = eval_map_body_meta(graph, *l, map_inputs, graph_meta, fallback_dt, memo);
-            let rm = eval_map_body_meta(graph, *r, map_inputs, graph_meta, fallback_dt, memo);
-            lm.add(rm)
-        }
-        Some(GraphNode::Scalar(ScalarOp::Binary(BinOp::Mul, l, r))) => {
-            let lm = eval_map_body_meta(graph, *l, map_inputs, graph_meta, fallback_dt, memo);
-            let rm = eval_map_body_meta(graph, *r, map_inputs, graph_meta, fallback_dt, memo);
-            lm.mul(rm)
-        }
+        Some(GraphNode::Scalar(op)) => eval_scalar_op(
+            op,
+            |child| eval_map_body_meta(graph, child, map_inputs, graph_meta, fallback_dt, memo),
+            |idx| {
+                map_inputs
+                    .get(idx)
+                    .and_then(|in_id| graph_meta.get(in_id.0))
+                    .copied()
+                    .unwrap_or_else(|| NodeMeta::unknown(fallback_dt))
+            },
+        ),
         Some(GraphNode::Raster(_)) | None => NodeMeta::unknown(fallback_dt),
     };
 

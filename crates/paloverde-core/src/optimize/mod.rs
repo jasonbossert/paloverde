@@ -1,5 +1,5 @@
 //! Stage 2 (optional): `ir::semantic::Graph` ──▶ `ir::semantic::Graph`.
-//! Runs hash-consed DAG optimization passes (GVN, DCE, identity-map elimination,
+//! Runs hash-consed DAG optimization passes (GVN, DCE, constant folding, identity-map elimination,
 //! and guarded `MathMode::Fast` algebraic identities).
 
 mod analysis;
@@ -39,7 +39,7 @@ pub trait Optimizer {
     fn optimize(&self, graph: &Graph, math_mode: MathMode, budget: OptBudget) -> Result<OptResult>;
 }
 
-/// Default bounded direct Rust DAG optimizer (GVN, DCE, identity-map elimination,
+/// Default bounded direct Rust DAG optimizer (GVN, DCE, constant folding, identity-map elimination,
 /// and guarded `MathMode::Fast` algebraic identities).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DirectPassOptimizer;
@@ -108,7 +108,7 @@ mod tests {
     use crate::compile::compile_plan;
     use crate::execute::{eval_reference, execute_compiled};
     use crate::ir::BinOp;
-    use crate::ir::ast::{lit, raster, var};
+    use crate::ir::ast::{Expr, lit, raster, var};
     use crate::ir::semantic::{
         DataType, GraphNode, GridSpec, Layout, MetadataBinding, RasterOp, ScalarMetadata, ScalarOp,
     };
@@ -351,7 +351,11 @@ mod tests {
         let graph = bind(&expr, &HashMap::new());
         let fast = optimize(&graph, MathMode::Fast, OptBudget::default()).unwrap();
 
-        assert_eq!(count_muls(&fast.graph), 1);
+        // Finite-range overflow guard must block `x * 0 -> 0`; exact constant folding
+        // evaluates `(Inf) * 0.0 -> NaN` instead.
+        assert!(fast.stop_reason.is_none());
+        assert_eq!(count_muls(&fast.graph), 0);
+        assert_eq!(fast.graph.nodes.len(), 1);
         let ref_out = eval_reference(&graph, &HashMap::new())
             .unwrap()
             .into_scalar_f32()
@@ -388,13 +392,153 @@ mod tests {
     #[test]
     fn const_f32_gvn_distinguishes_signed_zero() {
         let mut graph = Graph::new();
+        let a = graph.push_scalar(ScalarOp::Input {
+            name: "a".to_string(),
+            dtype: DataType::F32,
+        });
         let pos = graph.push_scalar(ScalarOp::ConstF32(0.0));
         let neg = graph.push_scalar(ScalarOp::ConstF32(-0.0));
-        let root = graph.push_scalar(ScalarOp::Binary(BinOp::Add, pos, neg));
+        let add_pos = graph.push_scalar(ScalarOp::Binary(BinOp::Add, a, pos));
+        let add_neg = graph.push_scalar(ScalarOp::Binary(BinOp::Add, a, neg));
+        let root = graph.push_scalar(ScalarOp::Binary(BinOp::Mul, add_pos, add_neg));
         graph.root = Some(root);
 
         let res = optimize(&graph, MathMode::Strict, OptBudget::default()).unwrap();
-        assert_eq!(res.graph.nodes.len(), 3);
+        assert_eq!(res.graph.nodes.len(), 6);
+    }
+
+    #[test]
+    fn constant_folding_nested_and_inside_raster_map() {
+        // Nested constant expression folds to a single ConstF32 in both Strict and Fast modes.
+        let expr = (lit(2.0) + lit(3.0)) * (lit(4.0) + lit(5.0));
+        let graph = bind(&expr, &HashMap::new());
+        for mode in [MathMode::Strict, MathMode::Fast] {
+            let res = optimize(&graph, mode, OptBudget::default()).unwrap();
+            assert!(res.stop_reason.is_none());
+            assert_eq!(res.graph.nodes.len(), 1);
+            assert!(matches!(
+                res.graph.get(res.graph.root.unwrap()),
+                Some(GraphNode::Scalar(ScalarOp::ConstF32(v))) if *v == 45.0
+            ));
+        }
+
+        // Constant subexpression inside a raster Map folds in both Strict and Fast modes,
+        // and in Fast mode `dem * (0.5 + 0.5)` collapses to `dem`.
+        let grid = test_grid();
+        let bindings = HashMap::from([("dem".to_string(), MetadataBinding::Grid(grid))]);
+        let id_scaled = raster("dem") * (lit(0.5) + lit(0.5));
+        let map_graph = bind(&id_scaled, &bindings);
+
+        let strict_res = optimize(&map_graph, MathMode::Strict, OptBudget::default()).unwrap();
+        assert!(strict_res.stop_reason.is_none());
+        assert_eq!(count_maps(&strict_res.graph), 1);
+        assert!(
+            !strict_res
+                .graph
+                .nodes
+                .iter()
+                .any(|n| matches!(n, GraphNode::Scalar(ScalarOp::Binary(BinOp::Add, _, _)))),
+            "expected inner 0.5 + 0.5 to fold in Strict mode"
+        );
+
+        let fast_res = optimize(&map_graph, MathMode::Fast, OptBudget::default()).unwrap();
+        assert!(fast_res.stop_reason.is_none());
+        assert_eq!(count_maps(&fast_res.graph), 0);
+    }
+
+    #[test]
+    fn constant_folding_strict_preserves_ieee754_edge_cases() {
+        let cases: Vec<(Expr, &str)> = vec![
+            (lit(-0.0) + lit(0.0), "-0.0 + 0.0 -> +0.0"),
+            (lit(-0.0) + lit(-0.0), "-0.0 + -0.0 -> -0.0"),
+            (lit(-0.0) * lit(1.0), "-0.0 * 1.0 -> -0.0"),
+            (lit(-0.0) * lit(-1.0), "-0.0 * -1.0 -> +0.0"),
+            (lit(-2.0) * lit(0.0), "-2.0 * 0.0 -> -0.0"),
+            (lit(f32::INFINITY) + lit(1.0), "Inf + 1.0 -> Inf"),
+            (
+                lit(f32::INFINITY) + lit(f32::NEG_INFINITY),
+                "Inf + -Inf -> NaN",
+            ),
+            (lit(f32::INFINITY) * lit(0.0), "Inf * 0.0 -> NaN"),
+            (lit(f32::NEG_INFINITY) * lit(2.0), "-Inf * 2.0 -> -Inf"),
+            (lit(f32::NAN) + lit(1.0), "NaN + 1.0 -> NaN"),
+            (lit(f32::NAN) * lit(0.0), "NaN * 0.0 -> NaN"),
+            (lit(f32::MAX) + lit(f32::MAX), "MAX + MAX -> Inf"),
+            (lit(f32::MAX) * lit(2.0), "MAX * 2.0 -> Inf"),
+            (lit(-f32::MAX) * lit(2.0), "-MAX * 2.0 -> -Inf"),
+        ];
+
+        for (expr, label) in cases {
+            let graph = bind(&expr, &HashMap::new());
+            let ref_val = eval_reference(&graph, &HashMap::new())
+                .unwrap()
+                .into_scalar_f32()
+                .unwrap();
+
+            let res = optimize(&graph, MathMode::Strict, OptBudget::default()).unwrap();
+            assert!(res.stop_reason.is_none(), "{label}: did not converge");
+            assert_eq!(res.graph.nodes.len(), 1, "{label}: expected 1 folded node");
+
+            let opt_val = eval_reference(&res.graph, &HashMap::new())
+                .unwrap()
+                .into_scalar_f32()
+                .unwrap();
+            if ref_val.is_nan() {
+                assert!(opt_val.is_nan(), "{label}: expected NaN, got {opt_val}");
+            } else {
+                assert_eq!(
+                    opt_val.to_bits(),
+                    ref_val.to_bits(),
+                    "{label}: bit mismatch (opt={opt_val}, ref={ref_val})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn constant_folding_fast_edge_cases() {
+        // Fast algebraic `x + 0 -> x` preserves -0.0 for (-0.0) + 0.0.
+        let neg_zero_graph = bind(&(lit(-0.0) + lit(0.0)), &HashMap::new());
+        let neg_zero_res = optimize(&neg_zero_graph, MathMode::Fast, OptBudget::default()).unwrap();
+        assert!(neg_zero_res.stop_reason.is_none());
+        assert_eq!(neg_zero_res.graph.nodes.len(), 1);
+        let v = eval_reference(&neg_zero_res.graph, &HashMap::new())
+            .unwrap()
+            .into_scalar_f32()
+            .unwrap();
+        assert_eq!(v.to_bits(), (-0.0_f32).to_bits());
+
+        // Non-finite and overflow cases still fold accurately without turning Inf/NaN * 0 into 0.
+        for (expr, expect_nan, expected_bits) in [
+            (lit(f32::INFINITY) * lit(0.0), true, 0),
+            (lit(f32::NAN) * lit(0.0), true, 0),
+            (lit(f32::INFINITY) + lit(f32::NEG_INFINITY), true, 0),
+            (
+                lit(f32::MAX) + lit(f32::MAX),
+                false,
+                f32::INFINITY.to_bits(),
+            ),
+            (lit(f32::MAX) * lit(2.0), false, f32::INFINITY.to_bits()),
+            (
+                lit(-f32::MAX) * lit(2.0),
+                false,
+                f32::NEG_INFINITY.to_bits(),
+            ),
+        ] {
+            let graph = bind(&expr, &HashMap::new());
+            let res = optimize(&graph, MathMode::Fast, OptBudget::default()).unwrap();
+            assert!(res.stop_reason.is_none());
+            assert_eq!(res.graph.nodes.len(), 1);
+            let out = eval_reference(&res.graph, &HashMap::new())
+                .unwrap()
+                .into_scalar_f32()
+                .unwrap();
+            if expect_nan {
+                assert!(out.is_nan(), "expected NaN, got {out}");
+            } else {
+                assert_eq!(out.to_bits(), expected_bits);
+            }
+        }
     }
 
     #[test]
