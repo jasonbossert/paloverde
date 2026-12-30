@@ -10,10 +10,10 @@ pub use paloverde_core::{
         self, PaloverdeError, Result, SourceSpan, ValidationError, ValidationErrorKind,
         ValidationReport,
     },
-    handle::{GridMeta, GridSchema, Raster, Scalar},
+    handle::{Raster, Scalar},
     ir::{
         self,
-        semantic::{DataType, GridSpec, Layout, MathMode},
+        semantic::{DataType, GridMeta, GridSchema, GridSpec, Layout, MathMode},
     },
     raster::{self, RasterBacking, RasterBuffer, RasterView},
 };

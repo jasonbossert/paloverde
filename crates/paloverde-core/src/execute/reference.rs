@@ -70,10 +70,10 @@ impl<'a> ReferenceInterpreter<'a> {
                 CachedEval::ScalarF32(self.eval_scalar(id, None, &mut memo)?)
             }
             GraphNode::Raster(RasterOp::Input { name, grid }) => {
-                if !matches!(grid.layout, Layout::RowMajor) {
+                if !matches!(grid.layout(), Layout::RowMajor) {
                     return Err(PaloverdeError::Execution(format!(
                         "unsupported layout {:?} for `{name}`; only RowMajor is supported",
-                        grid.layout
+                        grid.layout()
                     )));
                 }
                 let Some(RuntimeValue::Raster(view)) = self.inputs.get(name) else {
@@ -112,10 +112,10 @@ impl<'a> ReferenceInterpreter<'a> {
             GraphNode::Raster(RasterOp::Map {
                 inputs, body, grid, ..
             }) => {
-                if !matches!(grid.layout, Layout::RowMajor) {
+                if !matches!(grid.layout(), Layout::RowMajor) {
                     return Err(PaloverdeError::Execution(format!(
                         "unsupported layout {:?}; only RowMajor is supported",
-                        grid.layout
+                        grid.layout()
                     )));
                 }
                 let len = grid.checked_len().ok_or_else(|| {

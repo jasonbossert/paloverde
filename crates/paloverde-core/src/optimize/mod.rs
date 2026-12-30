@@ -110,7 +110,7 @@ mod tests {
     use crate::ir::BinOp;
     use crate::ir::ast::{Expr, lit, raster, var};
     use crate::ir::semantic::{
-        DataType, GraphNode, GridSpec, Layout, MetadataBinding, RasterOp, ScalarMetadata, ScalarOp,
+        DataType, GraphNode, GridSpec, Layout, MetadataBinding, RasterOp, ScalarOp,
     };
     use crate::lower::lower;
     use crate::raster::{RasterBuffer, RuntimeValue};
@@ -287,10 +287,7 @@ mod tests {
     fn fast_mode_blocks_mul_zero_on_unknown_nodata_nan_and_inf() {
         // Scalar unknown input: Mul must be retained and match reference on NaN / Inf / -Inf.
         let s_expr = var("a") * lit(0.0);
-        let s_bindings = HashMap::from([(
-            "a".to_string(),
-            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
-        )]);
+        let s_bindings = HashMap::from([("a".to_string(), MetadataBinding::Scalar(DataType::F32))]);
         let s_graph = bind(&s_expr, &s_bindings);
         let s_fast = optimize(&s_graph, MathMode::Fast, OptBudget::default()).unwrap();
         assert_eq!(count_muls(&s_fast.graph), 1);
@@ -370,10 +367,7 @@ mod tests {
     #[test]
     fn budget_zero_iters_skips_optimization() {
         let expr = var("a") * lit(1.0) + lit(0.0);
-        let bindings = HashMap::from([(
-            "a".to_string(),
-            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
-        )]);
+        let bindings = HashMap::from([("a".to_string(), MetadataBinding::Scalar(DataType::F32))]);
         let graph = bind(&expr, &bindings);
         let res = optimize(
             &graph,

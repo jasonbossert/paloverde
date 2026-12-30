@@ -36,11 +36,11 @@ pub fn execute_compiled(
             let (input_views, runtime_shape) = resolve_input_views(plan, inputs)?;
             let out_template = plan.buffers[out_buf_id.0].grid();
             let shape = runtime_shape.unwrap_or(out_template.shape);
-            let out_grid = GridSpec::new(out_template.layout, out_template.data_type, shape);
-            if !matches!(out_grid.layout, Layout::RowMajor) {
+            let out_grid = GridSpec::new(out_template.layout(), out_template.data_type(), shape);
+            if !matches!(out_grid.layout(), Layout::RowMajor) {
                 return Err(PaloverdeError::Execution(format!(
                     "unsupported output layout {:?}; only RowMajor is supported",
-                    out_grid.layout
+                    out_grid.layout()
                 )));
             }
             let out_len = out_grid.checked_len().ok_or_else(|| {
@@ -98,10 +98,10 @@ fn resolve_input_views<'a>(
             )));
         };
         let view = *view;
-        if !matches!(view.grid.layout, Layout::RowMajor) {
+        if !matches!(view.grid.layout(), Layout::RowMajor) {
             return Err(PaloverdeError::Execution(format!(
                 "unsupported layout {:?} for `{name}`; only RowMajor is supported",
-                view.grid.layout
+                view.grid.layout()
             )));
         }
         if !view.grid.matches_schema(grid) {

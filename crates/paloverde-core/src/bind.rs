@@ -104,10 +104,10 @@ impl<'a> Binder<'a> {
             return id;
         }
         match self.bindings.get(name) {
-            Some(MetadataBinding::Scalar(meta)) => {
+            Some(MetadataBinding::Scalar(dtype)) => {
                 let id = self.graph.push_scalar(ScalarOp::Input {
                     name: name.to_string(),
-                    dtype: meta.data_type,
+                    dtype: *dtype,
                 });
                 self.symbolic_scalars.insert(name.to_string(), id);
                 id

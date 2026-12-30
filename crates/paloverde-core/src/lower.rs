@@ -101,10 +101,10 @@ impl<'a> RasterLowerer<'a> {
 
         let ssa = match node {
             GraphNode::Raster(RasterOp::Input { name, grid, .. }) => {
-                if !matches!(grid.layout, Layout::RowMajor) {
+                if !matches!(grid.layout(), Layout::RowMajor) {
                     return Err(PaloverdeError::Lowering(format!(
                         "unsupported layout {:?} for raster `{name}`; only RowMajor is supported",
-                        grid.layout
+                        grid.layout()
                     )));
                 }
                 let buf_id = *self.input_buf_by_node.entry(id).or_insert_with(|| {
@@ -125,10 +125,10 @@ impl<'a> RasterLowerer<'a> {
             GraphNode::Raster(RasterOp::Map {
                 inputs, body, grid, ..
             }) => {
-                if !matches!(grid.layout, Layout::RowMajor) {
+                if !matches!(grid.layout(), Layout::RowMajor) {
                     return Err(PaloverdeError::Lowering(format!(
                         "unsupported layout {:?}; only RowMajor is supported",
-                        grid.layout
+                        grid.layout()
                     )));
                 }
                 let mut param_ssa = Vec::with_capacity(inputs.len());

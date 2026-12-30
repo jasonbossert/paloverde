@@ -11,7 +11,7 @@ use crate::compile::compile_plan;
 use crate::ir::BinOp;
 use crate::ir::ast::{Expr, ExprKind, lit, raster, var};
 use crate::ir::semantic::{
-    DataType, GridSpec, Layout, MathMode, MetadataBinding, RasterOp, ScalarMetadata, ScalarOp,
+    DataType, GridSpec, Layout, MathMode, MetadataBinding, RasterOp, ScalarOp,
 };
 use crate::lower::lower;
 use crate::optimize::{OptBudget, optimize};
@@ -192,14 +192,8 @@ fn run_pipeline_parity(
     let bindings = HashMap::from([
         ("r0".to_string(), MetadataBinding::Grid(grid)),
         ("r1".to_string(), MetadataBinding::Grid(grid)),
-        (
-            "s0".to_string(),
-            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
-        ),
-        (
-            "s1".to_string(),
-            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
-        ),
+        ("s0".to_string(), MetadataBinding::Scalar(DataType::F32)),
+        ("s1".to_string(), MetadataBinding::Scalar(DataType::F32)),
     ]);
     let inputs = HashMap::from([
         ("r0".to_string(), RuntimeValue::from(r0)),

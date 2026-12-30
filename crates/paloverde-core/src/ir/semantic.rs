@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use crate::error::{Result, ValidationError, ValidationErrorKind, ValidationReport};
+use crate::error::{
+    PaloverdeError, Result, SourceSpan, ValidationError, ValidationErrorKind, ValidationReport,
+};
 use crate::ir::BinOp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,21 +59,47 @@ pub enum MathMode {
     Fast,
 }
 
-/// Metadata for a raster grid
+/// Layout and element type schema for a raster grid (shape-independent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GridSpec {
+pub struct GridSchema {
     pub layout: Layout,
     pub data_type: DataType,
+}
+
+impl GridSchema {
+    pub const fn new(layout: Layout, data_type: DataType) -> Self {
+        Self { layout, data_type }
+    }
+}
+
+/// Metadata for a raster grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GridSpec {
+    pub schema: GridSchema,
     pub shape: (usize, usize),
 }
 
 impl GridSpec {
     pub fn new(layout: Layout, data_type: DataType, shape: (usize, usize)) -> Self {
         Self {
-            layout,
-            data_type,
+            schema: GridSchema { layout, data_type },
             shape,
         }
+    }
+
+    #[inline]
+    pub fn layout(&self) -> Layout {
+        self.schema.layout
+    }
+
+    #[inline]
+    pub fn data_type(&self) -> DataType {
+        self.schema.data_type
+    }
+
+    #[inline]
+    pub fn schema(&self) -> GridSchema {
+        self.schema
     }
 
     #[inline]
@@ -104,7 +132,30 @@ impl GridSpec {
     /// (ignoring `(rows, cols)` shape).
     #[inline]
     pub fn matches_schema(&self, other: &Self) -> bool {
-        self.layout == other.layout && self.data_type == other.data_type
+        self.schema == other.schema
+    }
+
+    /// Validates that this grid uses `Layout::RowMajor`, returning an
+    /// `Execution` error naming `context` otherwise.
+    pub fn require_row_major(&self, context: &str) -> Result<()> {
+        self.require_row_major_with(context, PaloverdeError::Execution)
+    }
+
+    /// Validates that this grid uses `Layout::RowMajor`, constructing the error
+    /// via `make_err` (e.g. `PaloverdeError::Lowering` or `PaloverdeError::Execution`).
+    pub fn require_row_major_with(
+        &self,
+        context: &str,
+        make_err: impl FnOnce(String) -> PaloverdeError,
+    ) -> Result<()> {
+        if matches!(self.schema.layout, Layout::RowMajor) {
+            Ok(())
+        } else {
+            Err(make_err(format!(
+                "unsupported layout {:?} for {context}; only RowMajor is supported",
+                self.schema.layout
+            )))
+        }
     }
 }
 
@@ -113,26 +164,106 @@ impl fmt::Display for GridSpec {
         write!(
             f,
             "shape={:?}, dtype={}, layout={}",
-            self.shape, self.data_type, self.layout
+            self.shape, self.schema.data_type, self.schema.layout
         )
     }
 }
 
+/// Distinguishes between a concrete, bound raster grid and a symbolic tracing
+/// grid whose `(rows, cols)` shape is not yet known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ScalarMetadata {
-    pub data_type: DataType,
+pub enum GridMeta {
+    Concrete(GridSpec),
+    Symbolic(GridSchema),
 }
 
-impl ScalarMetadata {
-    pub fn new(data_type: DataType) -> Self {
-        Self { data_type }
+impl GridMeta {
+    #[inline]
+    pub fn shape(&self) -> Option<(usize, usize)> {
+        match self {
+            GridMeta::Concrete(grid) => Some(grid.shape),
+            GridMeta::Symbolic(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn rows(&self) -> Option<usize> {
+        self.shape().map(|(r, _)| r)
+    }
+
+    #[inline]
+    pub fn cols(&self) -> Option<usize> {
+        self.shape().map(|(_, c)| c)
+    }
+
+    #[inline]
+    pub fn schema(&self) -> GridSchema {
+        match self {
+            GridMeta::Concrete(grid) => grid.schema,
+            GridMeta::Symbolic(schema) => *schema,
+        }
+    }
+
+    #[inline]
+    pub fn dtype(&self) -> DataType {
+        self.schema().data_type
+    }
+
+    #[inline]
+    pub fn layout(&self) -> Layout {
+        self.schema().layout
+    }
+
+    /// Checks whether `self` and `other` are compatible for an elementwise binary operation.
+    ///
+    /// When both sides are concrete, compares full `GridSpec` (shape, dtype, and layout).
+    /// When either side is symbolic, compares `GridSchema` (dtype and layout).
+    pub fn check_compatible(
+        self,
+        other: GridMeta,
+        left_name: Option<&str>,
+        right_name: Option<&str>,
+        span: Option<SourceSpan>,
+    ) -> Option<ValidationError> {
+        let kind = match (self, other) {
+            (GridMeta::Concrete(l), GridMeta::Concrete(r)) => {
+                (l != r).then(|| ValidationErrorKind::GridMismatch {
+                    left: l,
+                    right: r,
+                    left_name: left_name.map(str::to_owned),
+                    right_name: right_name.map(str::to_owned),
+                })?
+            }
+            _ => {
+                let (ls, rs) = (self.schema(), other.schema());
+                if ls.data_type != rs.data_type {
+                    ValidationErrorKind::DTypeMismatch {
+                        left: ls.data_type,
+                        right: rs.data_type,
+                        left_name: left_name.map(str::to_owned),
+                        right_name: right_name.map(str::to_owned),
+                    }
+                } else if ls.layout != rs.layout {
+                    ValidationErrorKind::LayoutMismatch {
+                        left: ls.layout,
+                        right: rs.layout,
+                        left_name: left_name.map(str::to_owned),
+                        right_name: right_name.map(str::to_owned),
+                    }
+                } else {
+                    return None;
+                }
+            }
+        };
+
+        Some(ValidationError { kind, span })
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MetadataBinding {
     Grid(GridSpec),
-    Scalar(ScalarMetadata),
+    Scalar(DataType),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -197,7 +328,7 @@ impl GraphNode {
     pub fn dtype(&self) -> DataType {
         match self {
             GraphNode::Raster(RasterOp::Input { grid, .. })
-            | GraphNode::Raster(RasterOp::Map { grid, .. }) => grid.data_type,
+            | GraphNode::Raster(RasterOp::Map { grid, .. }) => grid.data_type(),
             GraphNode::Scalar(ScalarOp::ConstF32(_)) => DataType::F32,
             GraphNode::Scalar(ScalarOp::Input { dtype, .. }) => *dtype,
             GraphNode::Scalar(ScalarOp::CellParam(_))
