@@ -7,18 +7,17 @@ use std::{
     sync::Arc,
 };
 
+pub use crate::ir::semantic::{GridMeta, GridSchema};
+
 use crate::{
     bind::{BoundSource, bind_with_sources},
     compile::{CompiledPlan, compile_plan},
     config::{BuildConfig, ExecConfig},
-    error::{
-        PaloverdeError, Result, SourceSpan, ValidationError, ValidationErrorKind, ValidationReport,
-    },
+    error::{PaloverdeError, Result, SourceSpan, ValidationError, ValidationReport},
     execute::{EvalResult, eval_reference, execute_compiled},
     ir::{
         BinOp,
         ast::{CompiledCall, Expr, ExprKind},
-        physical::{BufferRole, OutputTarget},
         semantic::{DataType, GraphNode, GridSpec, Layout, MathMode},
     },
     lower::lower,
@@ -104,7 +103,7 @@ impl Raster {
         math_mode: MathMode,
     ) -> Result<Self> {
         let bound = bind_plan_inputs(&plan, &rasters)?;
-        let out_grid = plan_output_grid(&plan, bound.input_grid)?;
+        let out_grid = plan.output_grid_for(bound.input_grid)?;
 
         let call = Arc::new(CompiledCall {
             plan,
@@ -170,38 +169,23 @@ impl Raster {
     }
 
     pub fn shape(&self) -> Option<(usize, usize)> {
-        match self.grid {
-            GridMeta::Concrete(grid) => Some(grid.shape),
-            GridMeta::Symbolic(_) => None,
-        }
+        self.grid.shape()
     }
 
     pub fn rows(&self) -> Option<usize> {
-        match self.grid {
-            GridMeta::Concrete(grid) => Some(grid.shape.0),
-            GridMeta::Symbolic(_) => None,
-        }
+        self.grid.rows()
     }
 
     pub fn cols(&self) -> Option<usize> {
-        match self.grid {
-            GridMeta::Concrete(grid) => Some(grid.shape.1),
-            GridMeta::Symbolic(_) => None,
-        }
+        self.grid.cols()
     }
 
     pub fn dtype(&self) -> DataType {
-        match self.grid {
-            GridMeta::Concrete(grid) => grid.data_type,
-            GridMeta::Symbolic(grid) => grid.data_type,
-        }
+        self.grid.dtype()
     }
 
     pub fn layout(&self) -> Layout {
-        match self.grid {
-            GridMeta::Concrete(grid) => grid.layout,
-            GridMeta::Symbolic(grid) => grid.layout,
-        }
+        self.grid.layout()
     }
 
     /// Whether this raster holds concrete in-memory data (either an owned
@@ -284,7 +268,8 @@ impl Raster {
         } else if let Some(err) = &rhs.error {
             Some(Arc::clone(err))
         } else {
-            check_grid_compatible(self.grid, rhs.grid, self.label(), rhs.label(), span.clone())
+            self.grid
+                .check_compatible(rhs.grid, self.label(), rhs.label(), span.clone())
                 .map(Arc::new)
         };
 
@@ -392,21 +377,14 @@ fn bind_plan_inputs(
     let mut used = Vec::new();
     let mut expected: Option<(GridSpec, String)> = None;
 
-    for role in &plan.plan.buffers {
-        let BufferRole::Input {
-            name,
-            grid: template,
-        } = role
-        else {
-            continue;
-        };
+    for (name, template) in plan.input_buffers() {
         let raster = rasters.get(name).ok_or_else(|| {
             PaloverdeError::Execution(format!(
                 "missing raster argument `{name}` for compiled plan"
             ))
         })?;
-        validate_plan_input(name, *template, raster, &mut expected)?;
-        used.push((name.clone(), raster.clone()));
+        validate_plan_input(name, template, raster, &mut expected)?;
+        used.push((name.to_owned(), raster.clone()));
     }
 
     Ok(BoundPlanInputs {
@@ -453,99 +431,6 @@ fn validate_plan_input(
         }
         _ => Ok(()),
     }
-}
-
-fn plan_output_grid(plan: &CompiledPlan, input_grid: Option<GridSpec>) -> Result<GridSpec> {
-    let out_template = match &plan.plan.output {
-        OutputTarget::Raster(buf_id) => plan.plan.buffers[buf_id.0].grid(),
-        OutputTarget::Scalar { .. } => {
-            return Err(PaloverdeError::Execution(
-                "compiled plan produces a scalar, not a raster".to_string(),
-            ));
-        }
-    };
-    Ok(match input_grid {
-        Some(g) => GridSpec::new(out_template.layout, out_template.data_type, g.shape),
-        None => out_template,
-    })
-}
-
-fn check_grid_compatible(
-    left: GridMeta,
-    right: GridMeta,
-    left_name: Option<&str>,
-    right_name: Option<&str>,
-    span: Option<SourceSpan>,
-) -> Option<ValidationError> {
-    let err_kind = match (left, right) {
-        (GridMeta::Concrete(l), GridMeta::Concrete(r)) => {
-            if l != r {
-                Some(ValidationErrorKind::GridMismatch {
-                    left: l,
-                    right: r,
-                    left_name: left_name.map(str::to_owned),
-                    right_name: right_name.map(str::to_owned),
-                })
-            } else {
-                None
-            }
-        }
-
-        // Symbolic rasters don't know their shape yet during tracing,
-        // so compare both dtype and layout schema:
-        (GridMeta::Symbolic(l), GridMeta::Symbolic(r)) => {
-            if l.data_type != r.data_type {
-                Some(ValidationErrorKind::DTypeMismatch {
-                    left: l.data_type,
-                    right: r.data_type,
-                    left_name: left_name.map(str::to_owned),
-                    right_name: right_name.map(str::to_owned),
-                })
-            } else if l.layout != r.layout {
-                Some(ValidationErrorKind::LayoutMismatch {
-                    left: l.layout,
-                    right: r.layout,
-                    left_name: left_name.map(str::to_owned),
-                    right_name: right_name.map(str::to_owned),
-                })
-            } else {
-                None
-            }
-        }
-
-        // Mixed Concrete + Symbolic (e.g., inside @pv.compile): compare dtype and layout
-        _ => {
-            let ((ld, ll), (rd, rl)) = match (left, right) {
-                (GridMeta::Concrete(g), GridMeta::Symbolic(s)) => {
-                    ((g.data_type, g.layout), (s.data_type, s.layout))
-                }
-                (GridMeta::Symbolic(s), GridMeta::Concrete(g)) => {
-                    ((s.data_type, s.layout), (g.data_type, g.layout))
-                }
-                _ => unreachable!(),
-            };
-            if ld != rd {
-                Some(ValidationErrorKind::DTypeMismatch {
-                    left: ld,
-                    right: rd,
-                    left_name: left_name.map(str::to_owned),
-                    right_name: right_name.map(str::to_owned),
-                })
-            } else if ll != rl {
-                Some(ValidationErrorKind::LayoutMismatch {
-                    left: ll,
-                    right: rl,
-                    left_name: left_name.map(str::to_owned),
-                    right_name: right_name.map(str::to_owned),
-                })
-            } else {
-                None
-            }
-        }
-    };
-
-    let kind = err_kind?;
-    Some(ValidationError { kind, span })
 }
 
 #[must_use = "lazy Scalar handles do nothing unless computed or read via item()"]
@@ -803,21 +688,6 @@ impl_all_binops!(Mul, mul, |a, b| Expr::new(ExprKind::Binary(
     a,
     b
 )));
-
-// Distinguishes between a concrete, bound Raster and a symbolic tracing raster, where the //
-// size is unkown
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GridMeta {
-    Concrete(GridSpec),
-    Symbolic(GridSchema),
-}
-
-/// Metadata for a symbolic raster grid
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GridSchema {
-    pub layout: Layout,
-    pub data_type: DataType,
-}
 
 fn execute_compiled_call(call: &CompiledCall, exec_cfg: &ExecConfig) -> Result<RasterBuffer> {
     let mut materialized = Vec::with_capacity(call.rasters.len());

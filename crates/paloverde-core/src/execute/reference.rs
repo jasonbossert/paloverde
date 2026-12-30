@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{PaloverdeError, Result};
-use crate::ir::semantic::{Graph, GraphNode, Layout, NodeId, RasterOp, ScalarOp};
+use crate::ir::semantic::{Graph, GraphNode, NodeId, RasterOp, ScalarOp};
 use crate::raster::{RasterBuffer, RuntimeValue};
 
 use super::EvalResult;
@@ -70,12 +70,7 @@ impl<'a> ReferenceInterpreter<'a> {
                 CachedEval::ScalarF32(self.eval_scalar(id, None, &mut memo)?)
             }
             GraphNode::Raster(RasterOp::Input { name, grid }) => {
-                if !matches!(grid.layout, Layout::RowMajor) {
-                    return Err(PaloverdeError::Execution(format!(
-                        "unsupported layout {:?} for `{name}`; only RowMajor is supported",
-                        grid.layout
-                    )));
-                }
+                grid.require_row_major(&format!("`{name}`"))?;
                 let Some(RuntimeValue::Raster(view)) = self.inputs.get(name) else {
                     return Err(PaloverdeError::Execution(format!(
                         "missing or mismatched raster runtime input `{name}`"
@@ -87,37 +82,13 @@ impl<'a> ReferenceInterpreter<'a> {
                         grid, view.grid
                     )));
                 }
-                let expected_len = grid.checked_len().ok_or_else(|| {
-                    PaloverdeError::Execution(format!(
-                        "runtime grid shape {:?} for `{name}` overflows cell count",
-                        grid.shape
-                    ))
-                })?;
-                if view.values.len() != expected_len {
-                    return Err(PaloverdeError::Execution(format!(
-                        "runtime buffer length mismatch for `{name}`: values len {} != expected {expected_len}",
-                        view.values.len()
-                    )));
-                }
-                if let Some(mask) = view.valid
-                    && mask.len() != expected_len
-                {
-                    return Err(PaloverdeError::Execution(format!(
-                        "runtime validity mask length mismatch for `{name}`: mask len {} != expected {expected_len}",
-                        mask.len()
-                    )));
-                }
+                view.validate(name)?;
                 CachedEval::Raster(Arc::new(view.to_buffer()))
             }
             GraphNode::Raster(RasterOp::Map {
                 inputs, body, grid, ..
             }) => {
-                if !matches!(grid.layout, Layout::RowMajor) {
-                    return Err(PaloverdeError::Execution(format!(
-                        "unsupported layout {:?}; only RowMajor is supported",
-                        grid.layout
-                    )));
-                }
+                grid.require_row_major("raster map")?;
                 let len = grid.checked_len().ok_or_else(|| {
                     PaloverdeError::Execution(format!(
                         "grid shape {:?} overflows cell count",

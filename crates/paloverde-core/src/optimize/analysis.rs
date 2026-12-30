@@ -117,9 +117,9 @@ pub(crate) fn compute_meta(graph: &Graph) -> Vec<NodeMeta> {
                 |id| lookup(&meta, id, DataType::F32),
                 |_| NodeMeta::unknown(DataType::F32),
             ),
-            GraphNode::Raster(RasterOp::Input { grid, .. }) => NodeMeta::unknown(grid.data_type),
+            GraphNode::Raster(RasterOp::Input { grid, .. }) => NodeMeta::unknown(grid.data_type()),
             GraphNode::Raster(RasterOp::Map { inputs, body, grid }) => {
-                eval_scalar_meta(graph, *body, inputs, &meta, grid.data_type)
+                eval_scalar_meta(graph, *body, inputs, &meta, grid.data_type())
             }
         };
         meta.push(m);

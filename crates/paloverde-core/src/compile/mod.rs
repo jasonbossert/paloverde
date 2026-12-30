@@ -10,6 +10,7 @@ use cranelift_module::default_libcall_names;
 
 use crate::error::{PaloverdeError, Result};
 use crate::ir::physical::{OutputTarget, PhysicalPlan, Segment};
+use crate::ir::semantic::GridSpec;
 
 /// Uniform C-ABI descriptor for raster value + validity buffers passed to JIT kernels.
 ///
@@ -42,6 +43,22 @@ impl CompiledPlan {
     /// Returns the lowered `PhysicalPlan` compiled into this plan.
     pub fn plan(&self) -> &PhysicalPlan {
         &self.plan
+    }
+
+    /// Iterates over named raster input buffers and their template `GridSpec`s.
+    pub fn input_buffers(&self) -> impl Iterator<Item = (&str, GridSpec)> {
+        self.plan.input_buffers()
+    }
+
+    /// Resolves the output raster `GridSpec` for an optional runtime `input_grid`.
+    pub fn output_grid_for(&self, input_grid: Option<GridSpec>) -> Result<GridSpec> {
+        self.plan.output_grid_for(input_grid)
+    }
+
+    /// Returns all scalar input names referenced by this plan, deduplicated in
+    /// encounter order.
+    pub fn scalar_input_names(&self) -> Vec<String> {
+        self.plan.scalar_input_names()
     }
 }
 

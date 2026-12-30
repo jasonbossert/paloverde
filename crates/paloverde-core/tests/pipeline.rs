@@ -7,7 +7,7 @@ use paloverde_core::compile::compile_plan;
 use paloverde_core::execute::{eval_reference, execute_compiled};
 use paloverde_core::ir::ast::{lit, raster, var};
 use paloverde_core::ir::semantic::{
-    DataType, GraphNode, GridSpec, Layout, MathMode, MetadataBinding, RasterOp, ScalarMetadata,
+    DataType, GraphNode, GridSpec, Layout, MathMode, MetadataBinding, RasterOp,
 };
 use paloverde_core::lower::lower;
 use paloverde_core::raster::{RasterBuffer, RuntimeValue};
@@ -16,14 +16,8 @@ use paloverde_core::raster::{RasterBuffer, RuntimeValue};
 fn eval_scalar_expression() {
     let expr = var("a") * lit(2.0) + var("b");
     let bindings = HashMap::from([
-        (
-            "a".to_string(),
-            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
-        ),
-        (
-            "b".to_string(),
-            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
-        ),
+        ("a".to_string(), MetadataBinding::Scalar(DataType::F32)),
+        ("b".to_string(), MetadataBinding::Scalar(DataType::F32)),
     ]);
     let graph = bind(&expr, &bindings);
     let inputs = HashMap::from([
@@ -46,10 +40,7 @@ fn eval_raster_scalar_dag_with_sharing_and_nodata() {
     let bindings = HashMap::from([
         ("dem".to_string(), MetadataBinding::Grid(grid)),
         ("bias".to_string(), MetadataBinding::Grid(grid)),
-        (
-            "scale".to_string(),
-            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
-        ),
+        ("scale".to_string(), MetadataBinding::Scalar(DataType::F32)),
     ]);
     let graph = bind(&expr, &bindings);
 
@@ -81,14 +72,8 @@ fn jit_matches_reference_scalar_and_polymorphic_raster() {
     // 1. Scalar-only JIT vs reference
     let scalar_expr = var("a") * lit(2.0) + var("b");
     let scalar_bindings = HashMap::from([
-        (
-            "a".to_string(),
-            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
-        ),
-        (
-            "b".to_string(),
-            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
-        ),
+        ("a".to_string(), MetadataBinding::Scalar(DataType::F32)),
+        ("b".to_string(), MetadataBinding::Scalar(DataType::F32)),
     ]);
     let scalar_graph = bind(&scalar_expr, &scalar_bindings);
     let scalar_plan = lower(&scalar_graph, MathMode::Strict).unwrap();
@@ -116,10 +101,7 @@ fn jit_matches_reference_scalar_and_polymorphic_raster() {
     let bindings = HashMap::from([
         ("dem".to_string(), MetadataBinding::Grid(compile_grid)),
         ("bias".to_string(), MetadataBinding::Grid(compile_grid)),
-        (
-            "scale".to_string(),
-            MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
-        ),
+        ("scale".to_string(), MetadataBinding::Scalar(DataType::F32)),
     ]);
     let graph = bind(&expr, &bindings);
     let plan = lower(&graph, MathMode::Strict).unwrap();
@@ -145,10 +127,7 @@ fn jit_matches_reference_scalar_and_polymorphic_raster() {
         let ref_bindings = HashMap::from([
             ("dem".to_string(), MetadataBinding::Grid(grid)),
             ("bias".to_string(), MetadataBinding::Grid(grid)),
-            (
-                "scale".to_string(),
-                MetadataBinding::Scalar(ScalarMetadata::new(DataType::F32)),
-            ),
+            ("scale".to_string(), MetadataBinding::Scalar(DataType::F32)),
         ]);
         let ref_graph = bind(&expr, &ref_bindings);
         let ref_out = eval_reference(&ref_graph, &rt_inputs)

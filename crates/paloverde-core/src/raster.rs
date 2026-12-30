@@ -55,8 +55,7 @@ pub struct RasterBuffer {
 }
 
 impl RasterBuffer {
-    /// Creates a new all-valid `RasterBuffer` from row-major `f32` values.
-    pub fn from_vec(grid: GridSpec, values: Vec<f32>) -> Result<Self> {
+    fn from_parts(grid: GridSpec, values: Vec<f32>, valid: Option<Vec<u8>>) -> Result<Self> {
         let expected = grid.checked_len().ok_or_else(|| {
             PaloverdeError::Execution(format!("grid shape {:?} overflows cell count", grid.shape))
         })?;
@@ -67,30 +66,29 @@ impl RasterBuffer {
                 grid.shape
             )));
         }
-        Ok(Self {
-            grid,
-            values,
-            valid: None,
-        })
-    }
-
-    /// Creates a `RasterBuffer` with an explicit validity mask (`1` = valid, `0` = NoData).
-    pub fn with_valid(grid: GridSpec, values: Vec<f32>, valid: Vec<u8>) -> Result<Self> {
-        let expected = grid.checked_len().ok_or_else(|| {
-            PaloverdeError::Execution(format!("grid shape {:?} overflows cell count", grid.shape))
-        })?;
-        if values.len() != expected || valid.len() != expected {
+        if let Some(mask) = &valid
+            && mask.len() != expected
+        {
             return Err(PaloverdeError::Execution(format!(
-                "raster buffer length mismatch: values={}, valid={}, expected={expected}",
-                values.len(),
-                valid.len()
+                "raster validity mask length mismatch: valid={}, expected={expected}",
+                mask.len()
             )));
         }
         Ok(Self {
             grid,
             values,
-            valid: Some(valid),
+            valid,
         })
+    }
+
+    /// Creates a new all-valid `RasterBuffer` from row-major `f32` values.
+    pub fn from_vec(grid: GridSpec, values: Vec<f32>) -> Result<Self> {
+        Self::from_parts(grid, values, None)
+    }
+
+    /// Creates a `RasterBuffer` with an explicit validity mask (`1` = valid, `0` = NoData).
+    pub fn with_valid(grid: GridSpec, values: Vec<f32>, valid: Vec<u8>) -> Result<Self> {
+        Self::from_parts(grid, values, Some(valid))
     }
 
     /// Creates a zero-filled `RasterBuffer` for `grid`, optionally with an all-valid mask.
@@ -139,10 +137,7 @@ impl RasterBuffer {
     /// Returns the number of valid cells in this buffer.
     #[inline]
     pub fn valid_count(&self) -> usize {
-        match &self.valid {
-            Some(mask) => mask.iter().filter(|&&b| b != 0).count(),
-            None => self.values.len(),
-        }
+        self.as_view().valid_count()
     }
 
     /// Returns a zero-copy borrowed view of this buffer.
@@ -164,6 +159,42 @@ pub struct RasterView<'a> {
 }
 
 impl RasterView<'_> {
+    /// Validates that this view is row-major, has non-overflowing cell and byte
+    /// counts, and has value and optional validity mask lengths matching `self.grid`.
+    pub fn validate(&self, name: &str) -> Result<()> {
+        self.grid.require_row_major(&format!("`{name}`"))?;
+        let expected_len = self.grid.checked_len().ok_or_else(|| {
+            PaloverdeError::Execution(format!(
+                "runtime grid shape {:?} for `{name}` overflows cell count",
+                self.grid.shape
+            ))
+        })?;
+        if expected_len
+            .checked_mul(std::mem::size_of::<f32>())
+            .is_none()
+        {
+            return Err(PaloverdeError::Execution(format!(
+                "runtime grid shape {:?} for `{name}` overflows byte size",
+                self.grid.shape
+            )));
+        }
+        if self.values.len() != expected_len {
+            return Err(PaloverdeError::Execution(format!(
+                "runtime buffer length mismatch for `{name}`: values len {} != expected {expected_len}",
+                self.values.len()
+            )));
+        }
+        if let Some(mask) = self.valid
+            && mask.len() != expected_len
+        {
+            return Err(PaloverdeError::Execution(format!(
+                "runtime validity mask length mismatch for `{name}`: mask len {} != expected {expected_len}",
+                mask.len()
+            )));
+        }
+        Ok(())
+    }
+
     /// Returns the number of valid cells in this view.
     #[inline]
     pub fn valid_count(&self) -> usize {
@@ -193,5 +224,91 @@ pub enum RuntimeValue<'a> {
 impl<'a> From<&'a RasterBuffer> for RuntimeValue<'a> {
     fn from(buf: &'a RasterBuffer) -> Self {
         Self::Raster(buf.as_view())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raster_view_validate_checks_layout_overflow_and_lengths() {
+        let grid = GridSpec::new(Layout::RowMajor, DataType::F32, (2, 2));
+        let ok_view = RasterView {
+            grid,
+            values: &[1.0, 2.0, 3.0, 4.0],
+            valid: Some(&[1, 0, 1, 1]),
+        };
+        assert!(ok_view.validate("dem").is_ok());
+
+        let tiled_view = RasterView {
+            grid: GridSpec::new(Layout::Tiled { shape: (2, 2) }, DataType::F32, (2, 2)),
+            values: &[1.0, 2.0, 3.0, 4.0],
+            valid: None,
+        };
+        assert!(tiled_view.validate("dem").is_err());
+
+        let overflow_cells = RasterView {
+            grid: GridSpec::new(Layout::RowMajor, DataType::F32, (usize::MAX, 2)),
+            values: &[],
+            valid: None,
+        };
+        assert!(
+            overflow_cells
+                .validate("dem")
+                .unwrap_err()
+                .to_string()
+                .contains("overflows cell count")
+        );
+
+        let overflow_bytes = RasterView {
+            grid: GridSpec::new(Layout::RowMajor, DataType::F32, (usize::MAX / 2, 1)),
+            values: &[],
+            valid: None,
+        };
+        assert!(
+            overflow_bytes
+                .validate("dem")
+                .unwrap_err()
+                .to_string()
+                .contains("overflows byte size")
+        );
+
+        let bad_values = RasterView {
+            grid,
+            values: &[1.0],
+            valid: None,
+        };
+        assert!(
+            bad_values
+                .validate("dem")
+                .unwrap_err()
+                .to_string()
+                .contains("length mismatch")
+        );
+
+        let bad_mask = RasterView {
+            grid,
+            values: &[1.0, 2.0, 3.0, 4.0],
+            valid: Some(&[1, 1]),
+        };
+        assert!(
+            bad_mask
+                .validate("dem")
+                .unwrap_err()
+                .to_string()
+                .contains("mask length mismatch")
+        );
+    }
+
+    #[test]
+    fn raster_buffer_valid_count_delegates_to_view() {
+        let grid = GridSpec::new(Layout::RowMajor, DataType::F32, (2, 2));
+        let all_valid = RasterBuffer::from_vec(grid, vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+        assert_eq!(all_valid.valid_count(), 4);
+
+        let masked =
+            RasterBuffer::with_valid(grid, vec![1.0, 2.0, 3.0, 4.0], vec![1, 0, 1, 0]).unwrap();
+        assert_eq!(masked.valid_count(), 2);
     }
 }
