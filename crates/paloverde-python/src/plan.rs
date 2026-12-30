@@ -1,7 +1,7 @@
 //! Compiled plan execution and low-level `compile()` entry point.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
@@ -12,7 +12,7 @@ use paloverde::compiler::lower::lower;
 use paloverde::compiler::optimize::{OptBudget, optimize};
 use paloverde::error::PaloverdeError;
 use paloverde::ir::ast::Expr;
-use paloverde::ir::physical::{OutputTarget, Segment};
+use paloverde::ir::physical::OutputTarget;
 use paloverde::ir::semantic::{DataType, GridSpec, Layout, MathMode, MetadataBinding};
 use paloverde::raster::{RasterView, RuntimeValue};
 use paloverde::{Raster, Scalar};
@@ -176,28 +176,7 @@ impl PyCompiledPlan {
 
     /// Internal: scalar input names referenced by this compiled plan.
     fn _scalar_input_names(&self) -> Vec<String> {
-        let mut seen = HashSet::new();
-        let mut names = Vec::new();
-        let plan = self.inner.plan();
-        for seg in &plan.segments {
-            match seg {
-                Segment::Jit(jit_seg) => {
-                    for name in &jit_seg.scalar_inputs {
-                        if seen.insert(name.as_str()) {
-                            names.push(name.clone());
-                        }
-                    }
-                }
-            }
-        }
-        if let OutputTarget::Scalar { scalar_inputs, .. } = &plan.output {
-            for name in scalar_inputs {
-                if seen.insert(name.as_str()) {
-                    names.push(name.clone());
-                }
-            }
-        }
-        names
+        self.inner.scalar_input_names()
     }
 
     /// Internal: binds the compiled plan to `Raster` handles and float scalars,

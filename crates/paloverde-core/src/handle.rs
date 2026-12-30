@@ -18,7 +18,6 @@ use crate::{
     ir::{
         BinOp,
         ast::{CompiledCall, Expr, ExprKind},
-        physical::{BufferRole, OutputTarget},
         semantic::{DataType, GraphNode, GridSpec, Layout, MathMode},
     },
     lower::lower,
@@ -104,7 +103,7 @@ impl Raster {
         math_mode: MathMode,
     ) -> Result<Self> {
         let bound = bind_plan_inputs(&plan, &rasters)?;
-        let out_grid = plan_output_grid(&plan, bound.input_grid)?;
+        let out_grid = plan.output_grid_for(bound.input_grid)?;
 
         let call = Arc::new(CompiledCall {
             plan,
@@ -378,21 +377,14 @@ fn bind_plan_inputs(
     let mut used = Vec::new();
     let mut expected: Option<(GridSpec, String)> = None;
 
-    for role in &plan.plan.buffers {
-        let BufferRole::Input {
-            name,
-            grid: template,
-        } = role
-        else {
-            continue;
-        };
+    for (name, template) in plan.input_buffers() {
         let raster = rasters.get(name).ok_or_else(|| {
             PaloverdeError::Execution(format!(
                 "missing raster argument `{name}` for compiled plan"
             ))
         })?;
-        validate_plan_input(name, *template, raster, &mut expected)?;
-        used.push((name.clone(), raster.clone()));
+        validate_plan_input(name, template, raster, &mut expected)?;
+        used.push((name.to_owned(), raster.clone()));
     }
 
     Ok(BoundPlanInputs {
@@ -439,21 +431,6 @@ fn validate_plan_input(
         }
         _ => Ok(()),
     }
-}
-
-fn plan_output_grid(plan: &CompiledPlan, input_grid: Option<GridSpec>) -> Result<GridSpec> {
-    let out_template = match &plan.plan.output {
-        OutputTarget::Raster(buf_id) => plan.plan.buffers[buf_id.0].grid(),
-        OutputTarget::Scalar { .. } => {
-            return Err(PaloverdeError::Execution(
-                "compiled plan produces a scalar, not a raster".to_string(),
-            ));
-        }
-    };
-    Ok(match input_grid {
-        Some(g) => GridSpec::new(out_template.layout(), out_template.data_type(), g.shape),
-        None => out_template,
-    })
 }
 
 #[must_use = "lazy Scalar handles do nothing unless computed or read via item()"]
