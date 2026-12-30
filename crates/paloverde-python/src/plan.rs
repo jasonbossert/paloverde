@@ -1,6 +1,7 @@
 //! Compiled plan execution and low-level `compile()` entry point.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
@@ -11,7 +12,7 @@ use paloverde::compiler::lower::lower;
 use paloverde::compiler::optimize::{OptBudget, optimize};
 use paloverde::error::PaloverdeError;
 use paloverde::ir::ast::Expr;
-use paloverde::ir::physical::OutputTarget;
+use paloverde::ir::physical::{OutputTarget, Segment};
 use paloverde::ir::semantic::{
     DataType, GridSpec, Layout, MathMode, MetadataBinding, ScalarMetadata,
 };
@@ -24,7 +25,9 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pyme
 use crate::config::PyMathMode;
 use crate::handles::{PyRaster, PyScalar};
 use crate::ir::PyExpr;
-use crate::numpy_io::{PyRasterOutput, c_contiguous_slice, view_to_numpy_parts};
+use crate::numpy_io::{
+    PyRasterOutput, c_contiguous_slice, check_immutably_backed, view_to_numpy_parts,
+};
 use crate::to_py_err;
 
 const TRACE_SENTINEL_SHAPE: (usize, usize) = (1, 1);
@@ -55,15 +58,40 @@ fn compile_expr_to_plan(
     compile_plan(&plan)
 }
 
-fn borrow_numpy_views<'py>(
+struct DetachedRasterInput<'py> {
+    grid: GridSpec,
+    values: Cow<'py, [f32]>,
+    valid: Option<Cow<'py, [u8]>>,
+}
+
+impl DetachedRasterInput<'_> {
+    fn as_view(&self) -> RasterView<'_> {
+        RasterView {
+            grid: self.grid,
+            values: self.values.as_ref(),
+            valid: self.valid.as_deref(),
+        }
+    }
+}
+
+fn prepare_detached_inputs<'py>(
+    py: Python<'py>,
     rasters: &'py HashMap<String, PyReadonlyArray2<'py, f32>>,
     masks: &'py HashMap<String, PyReadonlyArray2<'py, bool>>,
-) -> PyResult<HashMap<String, RasterView<'py>>> {
-    let mut views = HashMap::with_capacity(rasters.len());
+) -> PyResult<HashMap<String, DetachedRasterInput<'py>>> {
+    let np = py.import("numpy")?;
+    let mut prepared = HashMap::with_capacity(rasters.len());
     for (name, arr) in rasters {
         let shape = arr.shape();
         let grid = GridSpec::new(Layout::RowMajor, DataType::F32, (shape[0], shape[1]));
-        let values = c_contiguous_slice(arr, "raster", name)?;
+        let values_slice = c_contiguous_slice(arr, "raster", name)?;
+        // Only zero-copy across `py.detach` when the underlying NumPy buffer is
+        // immutably backed; otherwise snapshot into owned memory before releasing the GIL.
+        let values = if check_immutably_backed(&np, arr.as_any())?.is_ok() {
+            Cow::Borrowed(values_slice)
+        } else {
+            Cow::Owned(values_slice.to_vec())
+        };
 
         let valid = if let Some(mask_arr) = masks.get(name) {
             if mask_arr.shape() != shape {
@@ -75,21 +103,28 @@ fn borrow_numpy_views<'py>(
             }
             let bools = c_contiguous_slice(mask_arr, "mask", name)?;
             // SAFETY: `bool` in Rust/NumPy is 1 byte (`0` or `1`).
-            Some(unsafe { std::slice::from_raw_parts(bools.as_ptr().cast::<u8>(), bools.len()) })
+            let bytes =
+                unsafe { std::slice::from_raw_parts(bools.as_ptr().cast::<u8>(), bools.len()) };
+            let mask_cow = if check_immutably_backed(&np, mask_arr.as_any())?.is_ok() {
+                Cow::Borrowed(bytes)
+            } else {
+                Cow::Owned(bytes.to_vec())
+            };
+            Some(mask_cow)
         } else {
             None
         };
 
-        views.insert(
+        prepared.insert(
             name.clone(),
-            RasterView {
+            DetachedRasterInput {
                 grid,
                 values,
                 valid,
             },
         );
     }
-    Ok(views)
+    Ok(prepared)
 }
 
 /// Thread-safe compiled native plan; releases the GIL in `run()`.
@@ -123,11 +158,11 @@ impl PyCompiledPlan {
         let masks = masks.unwrap_or_default();
         let scalars = scalars.unwrap_or_default();
 
-        let views = borrow_numpy_views(&rasters, &masks)?;
+        let prepared = prepare_detached_inputs(py, &rasters, &masks)?;
         let mut rt_inputs: HashMap<String, RuntimeValue<'_>> =
-            HashMap::with_capacity(views.len() + scalars.len());
-        for (name, view) in &views {
-            rt_inputs.insert(name.clone(), RuntimeValue::Raster(*view));
+            HashMap::with_capacity(prepared.len() + scalars.len());
+        for (name, input) in &prepared {
+            rt_inputs.insert(name.clone(), RuntimeValue::Raster(input.as_view()));
         }
         for (name, val) in &scalars {
             rt_inputs.insert(name.clone(), RuntimeValue::ScalarF32(*val));
@@ -139,6 +174,32 @@ impl PyCompiledPlan {
 
         let out_buf = eval_res.into_raster().map_err(to_py_err)?;
         view_to_numpy_parts(py, out_buf.as_view())
+    }
+
+    /// Internal: scalar input names referenced by this compiled plan.
+    fn _scalar_input_names(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut names = Vec::new();
+        let plan = self.inner.plan();
+        for seg in &plan.segments {
+            match seg {
+                Segment::Jit(jit_seg) => {
+                    for name in &jit_seg.scalar_inputs {
+                        if seen.insert(name.as_str()) {
+                            names.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let OutputTarget::Scalar { scalar_inputs, .. } = &plan.output {
+            for name in scalar_inputs {
+                if seen.insert(name.as_str()) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        names
     }
 
     /// Internal: binds the compiled plan to `Raster` handles and float scalars,

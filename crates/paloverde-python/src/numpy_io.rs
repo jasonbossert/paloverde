@@ -162,7 +162,7 @@ struct ZeroCopySource {
 /// Walk `arr.base` to verify that `arr` and every backing `ndarray` ancestor are
 /// read-only down to an owning `ndarray` (rejecting read-only views of writable
 /// arrays or mutable non-`ndarray` buffers such as `bytearray` / `mmap`).
-fn check_immutably_backed(
+pub(crate) fn check_immutably_backed(
     np: &Bound<'_, PyModule>,
     arr: &Bound<'_, PyAny>,
 ) -> PyResult<Result<(), &'static str>> {

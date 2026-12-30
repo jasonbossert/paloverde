@@ -14,11 +14,11 @@ use crate::{
     error::{
         PaloverdeError, Result, SourceSpan, ValidationError, ValidationErrorKind, ValidationReport,
     },
-    execute::{EvalResult, execute_compiled},
+    execute::{EvalResult, eval_reference, execute_compiled},
     ir::{
         ast::{CompiledCall, Expr, ExprKind},
         physical::{BufferRole, OutputTarget},
-        semantic::{DataType, GridSpec, Layout, MathMode},
+        semantic::{DataType, GraphNode, GridSpec, Layout, MathMode},
     },
     lower::lower,
     optimize::{OptBudget, optimize},
@@ -293,9 +293,14 @@ impl Raster {
             None => raw_expr,
         };
 
+        let grid = match (self.grid, rhs.grid) {
+            (GridMeta::Symbolic(_), GridMeta::Concrete(c)) => GridMeta::Concrete(c),
+            _ => self.grid,
+        };
+
         Raster {
             expr,
-            grid: self.grid,
+            grid,
             label: None,
             error,
             materialized: None,
@@ -304,6 +309,12 @@ impl Raster {
     }
 
     pub fn validate(&self) -> std::result::Result<(), ValidationReport> {
+        if has_symbolic_leaf(&self.expr) {
+            return match &self.error {
+                Some(err) => Err(ValidationReport::single((**err).clone())),
+                None => Ok(()),
+            };
+        }
         let (graph, _) = bind_with_sources(&self.expr, &HashMap::new());
         match graph.validate() {
             Ok(_) => Ok(()),
@@ -480,7 +491,7 @@ fn check_grid_compatible(
         }
 
         // Symbolic rasters don't know their shape yet during tracing,
-        // so only compare dtype/layout schema:
+        // so compare both dtype and layout schema:
         (GridMeta::Symbolic(l), GridMeta::Symbolic(r)) => {
             if l.data_type != r.data_type {
                 Some(ValidationErrorKind::DTypeMismatch {
@@ -489,22 +500,40 @@ fn check_grid_compatible(
                     left_name: left_name.map(str::to_owned),
                     right_name: right_name.map(str::to_owned),
                 })
+            } else if l.layout != r.layout {
+                Some(ValidationErrorKind::LayoutMismatch {
+                    left: l.layout,
+                    right: r.layout,
+                    left_name: left_name.map(str::to_owned),
+                    right_name: right_name.map(str::to_owned),
+                })
             } else {
                 None
             }
         }
 
-        // Mixed Concrete + Symbolic (e.g., inside @pv.compile): compare dtype only
+        // Mixed Concrete + Symbolic (e.g., inside @pv.compile): compare dtype and layout
         _ => {
-            let (ld, rd) = match (left, right) {
-                (GridMeta::Concrete(g), GridMeta::Symbolic(s)) => (g.data_type, s.data_type),
-                (GridMeta::Symbolic(s), GridMeta::Concrete(g)) => (s.data_type, g.data_type),
+            let ((ld, ll), (rd, rl)) = match (left, right) {
+                (GridMeta::Concrete(g), GridMeta::Symbolic(s)) => {
+                    ((g.data_type, g.layout), (s.data_type, s.layout))
+                }
+                (GridMeta::Symbolic(s), GridMeta::Concrete(g)) => {
+                    ((s.data_type, s.layout), (g.data_type, g.layout))
+                }
                 _ => unreachable!(),
             };
             if ld != rd {
                 Some(ValidationErrorKind::DTypeMismatch {
                     left: ld,
                     right: rd,
+                    left_name: left_name.map(str::to_owned),
+                    right_name: right_name.map(str::to_owned),
+                })
+            } else if ll != rl {
+                Some(ValidationErrorKind::LayoutMismatch {
+                    left: ll,
+                    right: rl,
                     left_name: left_name.map(str::to_owned),
                     right_name: right_name.map(str::to_owned),
                 })
@@ -809,12 +838,43 @@ fn execute_compiled_call(call: &CompiledCall, exec_cfg: &ExecConfig) -> Result<R
     execute_compiled(&call.plan, &rt_inputs)?.into_raster()
 }
 
+fn has_symbolic_leaf(expr: &Expr) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.source_id()) {
+            continue;
+        }
+        match cur.kind() {
+            ExprKind::Var(_) | ExprKind::Raster(_) => return true,
+            ExprKind::ConstF32(_) | ExprKind::BoundRaster(_) | ExprKind::CompiledCall(_) => {}
+            ExprKind::Add(lhs, rhs) | ExprKind::Mul(lhs, rhs) => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+        }
+    }
+    false
+}
+
 fn eval_expr(expr: &Expr, build_cfg: &BuildConfig, exec_cfg: &ExecConfig) -> Result<EvalResult> {
     let (graph, bound_sources) = bind_with_sources(expr, &HashMap::new());
     graph.validate()?;
 
     let math_mode = build_cfg.math_mode;
     let opt = optimize(&graph, math_mode, OptBudget::default())?;
+
+    // Pure-scalar graphs do not benefit from spinning up a Cranelift JITModule.
+    if bound_sources.is_empty()
+        && opt
+            .graph
+            .root
+            .and_then(|r| opt.graph.get(r))
+            .is_some_and(GraphNode::is_scalar)
+    {
+        return eval_reference(&opt.graph, &HashMap::new());
+    }
+
     let plan = lower(&opt.graph, math_mode)?;
     let compiled = compile_plan(&plan)?;
 

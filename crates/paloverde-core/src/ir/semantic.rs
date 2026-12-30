@@ -81,12 +81,18 @@ impl GridSpec {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.shape.0 * self.shape.1
+        self.checked_len()
+            .expect("grid shape cell count overflows usize")
+    }
+
+    #[inline]
+    pub fn checked_len(&self) -> Option<usize> {
+        self.shape.0.checked_mul(self.shape.1)
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.shape.0 == 0 || self.shape.1 == 0
     }
 
     /// Returns `true` if `self` and `other` share the same layout and dtype

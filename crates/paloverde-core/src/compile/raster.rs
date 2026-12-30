@@ -6,7 +6,7 @@ use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Module};
 
-use crate::error::Result;
+use crate::error::{PaloverdeError, Result};
 use crate::ir::physical::{BufferId, JitSegment};
 
 use super::helpers::{HoistedBuffer, KernelCx, compile_local_fn};
@@ -26,9 +26,9 @@ pub(super) fn compile_raster_segment(
             unreachable!()
         };
 
-        let in_bufs = HoistedBuffer::load_descs(cx, inputs_ptr, seg.inputs.len());
-        let out_bufs = HoistedBuffer::load_descs(cx, outputs_ptr, seg.outputs.len());
-        let scalar_vals = cx.load_scalar_inputs(scalars_ptr, seg.scalar_inputs.len());
+        let in_bufs = HoistedBuffer::load_descs(cx, inputs_ptr, seg.inputs.len())?;
+        let out_bufs = HoistedBuffer::load_descs(cx, outputs_ptr, seg.outputs.len())?;
+        let scalar_vals = cx.load_scalar_inputs(scalars_ptr, seg.scalar_inputs.len())?;
 
         let zero = cx.zero_idx();
         let has_rows = cx.bcx.ins().icmp(IntCC::UnsignedLessThan, zero, rows);
@@ -44,7 +44,13 @@ pub(super) fn compile_raster_segment(
                     let all_valid = combine_input_masks(cx, &in_bufs, &in_row_bases, c);
 
                     let ssa = cx.emit_kernel_ops(&seg.ops, &scalar_vals, |cx, k| {
-                        Ok(in_bufs[k].load_f32(cx, in_row_bases[k], c))
+                        let buf = in_bufs.get(k).ok_or_else(|| {
+                            PaloverdeError::Compile(format!(
+                                "KernelOp::LoadCell({k}) out of bounds (inputs={})",
+                                in_bufs.len()
+                            ))
+                        })?;
+                        Ok(buf.load_f32(cx, in_row_bases[k], c))
                     })?;
 
                     store_masked_outputs(
@@ -101,7 +107,13 @@ fn store_masked_outputs(
     let is_valid_bool = cx.bcx.ins().icmp(IntCC::NotEqual, all_valid, zero_i8);
 
     for (m, &(_, out_ssa)) in outputs.iter().enumerate() {
-        let masked_val = cx.bcx.ins().select(is_valid_bool, ssa[out_ssa], zero_f32);
+        let out_val = *ssa.get(out_ssa).ok_or_else(|| {
+            PaloverdeError::Compile(format!(
+                "segment output SSA index {out_ssa} out of bounds (ops={})",
+                ssa.len()
+            ))
+        })?;
+        let masked_val = cx.bcx.ins().select(is_valid_bool, out_val, zero_f32);
         out_bufs[m].store_f32(cx, out_row_bases[m], col, masked_val);
 
         cx.if_then(out_bufs[m].has_mask, |cx| {

@@ -26,14 +26,20 @@ pub(super) fn compile_scalar_kernel(
         &[ptr_ty],
         &[types::F32],
         |cx, args| {
-            let scalar_vals = cx.load_scalar_inputs(args[0], num_scalars);
+            let scalar_vals = cx.load_scalar_inputs(args[0], num_scalars)?;
             let ssa = cx.emit_kernel_ops(ops, &scalar_vals, |_, _| {
                 Err(PaloverdeError::Compile(
                     "unexpected LoadCell in scalar kernel".to_string(),
                 ))
             })?;
 
-            cx.return_(&[ssa[result_op]]);
+            let out = *ssa.get(result_op).ok_or_else(|| {
+                PaloverdeError::Compile(format!(
+                    "scalar result SSA index {result_op} out of bounds (ops={})",
+                    ssa.len()
+                ))
+            })?;
+            cx.return_(&[out]);
             Ok(())
         },
     )

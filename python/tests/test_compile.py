@@ -327,3 +327,23 @@ def test_compile_concurrent_threads_and_config_isolation() -> None:
     assert results["strict"][0, 0] == 0.0 and not np.signbit(results["strict"][0, 0])
     assert results["fast"][0, 0] == 0.0 and np.signbit(results["fast"][0, 0])
     assert plus_zero.cache_size == 2
+
+
+def test_compile_skips_unused_scalar_and_bounds_cache() -> None:
+    from paloverde._paloverde import _symbolic_scalar_like
+
+    @pv.compile
+    def ignore_scalar(x: pv.Raster, unused: pv.Scalar | float, tag: str) -> pv.Raster:
+        _ = unused, tag
+        return x + 1.0
+
+    x = pv.from_numpy(np.array([[1.0, 2.0]], dtype=np.float32))
+    # An unbound symbolic Scalar raises if eagerly evaluated, proving unused Scalars are skipped.
+    unbound_scalar = _symbolic_scalar_like("never_bound")
+    out = ignore_scalar(x, unbound_scalar, "t0")
+    np.testing.assert_allclose(out.to_numpy(), [[2.0, 3.0]])
+
+    # Exceeding the default LRU bound (128) evicts older entries instead of growing unbounded.
+    for i in range(140):
+        _ = ignore_scalar(x, 0.0, f"t{i}")
+    assert ignore_scalar.cache_size <= 128
