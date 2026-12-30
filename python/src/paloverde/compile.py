@@ -18,7 +18,7 @@ from ._paloverde import (
     _symbolic_scalar_like,
     ir,
 )
-from .config import config, current_build_config
+from .config import MathModeLike, _normalize_math_mode, current_build_config
 
 __all__ = ["compile"]
 
@@ -68,8 +68,7 @@ def _classify_arg(
 
     if isinstance(value, Scalar):
         if math_mode_override is not None:
-            with config(math_mode=math_mode_override):
-                evaluated = value.item()
+            evaluated = value._item_with_mode(math_mode_override)
         else:
             evaluated = value.item()
         if evaluated is None:
@@ -176,7 +175,7 @@ class _CompiledWrapper(Generic[P]):
             if self._cache:
                 self._plan_cache[cache_key] = plan
 
-        return plan._run_handles(rasters, scalars or None)
+        return plan._bind_handles(rasters, scalars or None, active_mode)
 
 
 @overload
@@ -189,7 +188,7 @@ def compile(
     /,
     *,
     cache: bool = True,
-    math_mode: MathMode | None = None,
+    math_mode: MathModeLike | None = None,
 ) -> Callable[[Callable[P, Raster]], CompiledFunction[P]]: ...
 
 
@@ -198,24 +197,24 @@ def compile(
     /,
     *,
     cache: bool = True,
-    math_mode: MathMode | None = None,
+    math_mode: MathModeLike | None = None,
 ) -> CompiledFunction[P] | Callable[[Callable[P, Raster]], CompiledFunction[P]]:
     """Compile a Python function taking ``Raster`` / ``Scalar`` arguments.
 
     Supports both bare ``@pv.compile`` and parameterized
-    ``@pv.compile(cache=True, math_mode=...)``. Compiled plans are keyed on
-    ``(math_mode, dtype, layout, static_args)`` and exclude ``(rows, cols)``,
-    so calls with different raster shapes reuse the same compiled binary.
+    ``@pv.compile(cache=True, math_mode=...)``. Calling a compiled function
+    returns a lazy ``Raster`` backed by the cached shape-polymorphic plan
+    (call ``.compute()`` or ``.to_numpy()`` to execute). Compiled plans are
+    keyed on ``(math_mode, dtype, layout, static_args)`` and exclude
+    ``(rows, cols)``, so calls with different raster shapes reuse the same
+    compiled binary.
     """
-    if math_mode is not None and not isinstance(math_mode, MathMode):
-        raise TypeError(
-            f"math_mode must be a MathMode enum value or None, got {math_mode!r}"
-        )
+    normalized_mode = None if math_mode is None else _normalize_math_mode(math_mode)
 
     if fn is not None:
-        return _CompiledWrapper(fn, cache=cache, math_mode=math_mode)
+        return _CompiledWrapper(fn, cache=cache, math_mode=normalized_mode)
 
     def decorator(target: Callable[P, Raster]) -> CompiledFunction[P]:
-        return _CompiledWrapper(target, cache=cache, math_mode=math_mode)
+        return _CompiledWrapper(target, cache=cache, math_mode=normalized_mode)
 
     return decorator

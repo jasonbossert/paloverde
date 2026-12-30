@@ -11,9 +11,28 @@ pub enum Layout {
     Tiled { shape: (usize, usize) },
 }
 
+impl fmt::Display for Layout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Layout::RowMajor => write!(f, "row_major"),
+            Layout::Tiled {
+                shape: (rows, cols),
+            } => write!(f, "tiled:{rows}x{cols}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DataType {
     F32,
+}
+
+impl fmt::Display for DataType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DataType::F32 => write!(f, "float32"),
+        }
+    }
 }
 
 impl DataType {
@@ -68,6 +87,23 @@ impl GridSpec {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Returns `true` if `self` and `other` share the same layout and dtype
+    /// (ignoring `(rows, cols)` shape).
+    #[inline]
+    pub fn matches_schema(&self, other: &Self) -> bool {
+        self.layout == other.layout && self.data_type == other.data_type
+    }
+}
+
+impl fmt::Display for GridSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "shape={:?}, dtype={}, layout={}",
+            self.shape, self.data_type, self.layout
+        )
     }
 }
 

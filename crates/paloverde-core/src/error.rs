@@ -71,6 +71,30 @@ impl ValidationError {
     pub fn new(kind: ValidationErrorKind) -> Self {
         Self { kind, span: None }
     }
+
+    pub fn grid_mismatch(
+        left: GridSpec,
+        right: GridSpec,
+        left_name: Option<String>,
+        right_name: Option<String>,
+        span: Option<SourceSpan>,
+    ) -> Self {
+        Self {
+            kind: ValidationErrorKind::GridMismatch {
+                left,
+                right,
+                left_name,
+                right_name,
+            },
+            span,
+        }
+    }
+}
+
+impl From<ValidationError> for PaloverdeError {
+    fn from(err: ValidationError) -> Self {
+        PaloverdeError::Validation(ValidationReport::single(err))
+    }
 }
 
 impl fmt::Display for ValidationError {
@@ -84,6 +108,13 @@ impl fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
+fn format_operand_label(name: Option<&str>, fallback: &str) -> String {
+    match name {
+        Some(n) => format!("'{n}'"),
+        None => fallback.to_string(),
+    }
+}
+
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum ValidationErrorKind {
     #[error("unbound symbol `{0}`")]
@@ -96,11 +127,29 @@ pub enum ValidationErrorKind {
         found: &'static str,
     },
 
-    #[error("grid mismatch: {left:?} vs {right:?}")]
-    GridMismatch { left: GridSpec, right: GridSpec },
+    #[error(
+        "grid mismatch between {} ({left}) and {} ({right})",
+        format_operand_label(left_name.as_deref(), "left"),
+        format_operand_label(right_name.as_deref(), "right")
+    )]
+    GridMismatch {
+        left: GridSpec,
+        right: GridSpec,
+        left_name: Option<String>,
+        right_name: Option<String>,
+    },
 
-    #[error("dtype mismatch: {left:?} vs {right:?}")]
-    DTypeMismatch { left: DataType, right: DataType },
+    #[error(
+        "dtype mismatch between {} ({left}) and {} ({right})",
+        format_operand_label(left_name.as_deref(), "left"),
+        format_operand_label(right_name.as_deref(), "right")
+    )]
+    DTypeMismatch {
+        left: DataType,
+        right: DataType,
+        left_name: Option<String>,
+        right_name: Option<String>,
+    },
 
     #[error("invalid node reference {0}")]
     InvalidNode(NodeId),
@@ -114,14 +163,27 @@ pub struct ValidationReport {
     pub errors: Vec<(NodeId, ValidationError)>,
 }
 
+impl ValidationReport {
+    /// Wrap a single `ValidationError` (detached from a specific semantic `NodeId`).
+    pub fn single(err: ValidationError) -> Self {
+        Self {
+            errors: vec![(NodeId(0), err)],
+        }
+    }
+}
+
 impl fmt::Display for ValidationReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.errors.len() == 1 {
+            write!(f, "validation failed: {}", self.errors[0].1)?;
+            return Ok(());
+        }
         write!(f, "validation failed with {} error(s): ", self.errors.len())?;
-        for (i, (id, err)) in self.errors.iter().enumerate() {
+        for (i, (_, err)) in self.errors.iter().enumerate() {
             if i > 0 {
                 write!(f, "; ")?;
             }
-            write!(f, "{id}: {err}")?;
+            write!(f, "{err}")?;
         }
         Ok(())
     }

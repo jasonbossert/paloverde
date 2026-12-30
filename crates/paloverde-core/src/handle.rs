@@ -8,22 +8,24 @@ use std::{
 };
 
 use crate::{
-    bind::bind_with_sources,
-    compile::compile_plan,
+    bind::{BoundSource, bind_with_sources},
+    compile::{CompiledPlan, compile_plan},
     config::{BuildConfig, ExecConfig},
     error::{
         PaloverdeError, Result, SourceSpan, ValidationError, ValidationErrorKind, ValidationReport,
     },
     execute::{EvalResult, execute_compiled},
     ir::{
-        ast::{Expr, ExprKind},
-        semantic::{DataType, GridSpec, Layout, NodeId},
+        ast::{CompiledCall, Expr, ExprKind},
+        physical::{BufferRole, OutputTarget},
+        semantic::{DataType, GridSpec, Layout, MathMode},
     },
     lower::lower,
     optimize::{OptBudget, optimize},
     raster::{DataSource, RasterBacking, RasterBuffer, RasterView, RuntimeValue},
 };
 
+#[must_use = "lazy Raster handles do nothing unless computed or exported"]
 #[derive(Debug, Clone)]
 pub struct Raster {
     pub(crate) expr: Expr,
@@ -31,6 +33,7 @@ pub struct Raster {
     pub(crate) label: Option<Arc<str>>,
     pub(crate) error: Option<Arc<ValidationError>>,
     pub(crate) materialized: Option<Arc<RasterBuffer>>,
+    pub(crate) math_mode: MathMode,
 }
 
 impl Raster {
@@ -47,6 +50,7 @@ impl Raster {
             label: Some(name.into()),
             error: None,
             materialized: None,
+            math_mode: MathMode::Strict,
         }
     }
 
@@ -60,6 +64,7 @@ impl Raster {
             label: None,
             error: None,
             materialized: Some(buf),
+            math_mode: MathMode::Strict,
         }
     }
 
@@ -72,17 +77,52 @@ impl Raster {
             label: None,
             error: None,
             materialized: None,
+            math_mode: MathMode::Strict,
         }
     }
 
     // defaults to row-major
     pub fn from_slice(values: &[f32], shape: (usize, usize)) -> Result<Self> {
+        Self::from_vec(values.to_vec(), shape)
+    }
+
+    // defaults to row-major
+    pub fn from_vec(values: Vec<f32>, shape: (usize, usize)) -> Result<Self> {
         let (rows, cols) = shape;
-        let buf = RasterBuffer::row_major_f32(rows, cols, values.to_vec())?;
+        let buf = RasterBuffer::row_major_f32(rows, cols, values)?;
         Ok(Raster::from_buffer(buf))
     }
 
-    // Destructure and rebuild the Raster to makse sure the underlying RasterBuffer in
+    /// Construct a lazy `Raster` backed by a pre-compiled `CompiledPlan` and bound inputs.
+    ///
+    /// Validates shape/grid compatibility eagerly across all raster inputs referenced by `plan`.
+    pub fn from_compiled_plan(
+        plan: Arc<CompiledPlan>,
+        rasters: HashMap<String, Raster>,
+        scalars: Vec<(String, f32)>,
+        math_mode: MathMode,
+    ) -> Result<Self> {
+        let bound = bind_plan_inputs(&plan, &rasters)?;
+        let out_grid = plan_output_grid(&plan, bound.input_grid)?;
+
+        let call = Arc::new(CompiledCall {
+            plan,
+            rasters: bound.rasters,
+            scalars,
+            grid: out_grid,
+        });
+
+        Ok(Self {
+            expr: Expr::new(ExprKind::CompiledCall(call)),
+            grid: GridMeta::Concrete(out_grid),
+            label: None,
+            error: None,
+            materialized: None,
+            math_mode,
+        })
+    }
+
+    // Destructure and rebuild the Raster to make sure the underlying RasterBuffer in
     // both `expr` and `materialized` is updated without mutation.
     pub fn with_valid_mask(self, valid: Vec<u8>) -> Result<Self> {
         let Some(old_buf) = self.materialized else {
@@ -107,6 +147,7 @@ impl Raster {
             label: self.label,
             error: self.error,
             materialized: Some(new_buf),
+            math_mode: self.math_mode,
         })
     }
 
@@ -115,6 +156,10 @@ impl Raster {
             label: Some(name.into()),
             ..self
         }
+    }
+
+    pub fn with_math_mode(self, math_mode: MathMode) -> Self {
+        Self { math_mode, ..self }
     }
 }
 
@@ -158,12 +203,39 @@ impl Raster {
         }
     }
 
+    /// Whether this raster holds concrete in-memory data (either an owned
+    /// internal buffer or a zero-copy external backing), vs. a lazy expression.
     pub fn is_materialized(&self) -> bool {
-        self.materialized.is_some()
+        self.as_view().is_some()
+    }
+
+    /// Whether this raster is backed by a zero-copy external buffer (e.g. a
+    /// read-only NumPy array) rather than an owned internal buffer.
+    pub fn is_zero_copy(&self) -> bool {
+        matches!(
+            self.expr.kind(),
+            ExprKind::BoundRaster(DataSource::External(_))
+        )
     }
 
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
+    }
+
+    pub fn math_mode(&self) -> MathMode {
+        self.math_mode
+    }
+
+    pub fn error(&self) -> Option<&ValidationError> {
+        self.error.as_deref()
+    }
+
+    /// Returns `Err` if this handle carries a deferred validation error.
+    fn check_error(&self) -> Result<()> {
+        if let Some(err) = &self.error {
+            return Err((**err).clone().into());
+        }
+        Ok(())
     }
 
     pub fn as_buffer(&self) -> Option<&RasterBuffer> {
@@ -193,12 +265,26 @@ impl Raster {
         op: fn(Expr, Expr) -> Expr,
         span: Option<SourceSpan>,
     ) -> Raster {
+        self.combine_with_span_and_mode(rhs, op, span, self.math_mode)
+    }
+
+    /// Combine two rasters with a binary expression builder, caller `SourceSpan`,
+    /// and captured build-time `MathMode`.
+    #[doc(hidden)]
+    pub fn combine_with_span_and_mode(
+        &self,
+        rhs: &Raster,
+        op: fn(Expr, Expr) -> Expr,
+        span: Option<SourceSpan>,
+        math_mode: MathMode,
+    ) -> Raster {
         let error = if let Some(err) = &self.error {
             Some(Arc::clone(err))
         } else if let Some(err) = &rhs.error {
             Some(Arc::clone(err))
         } else {
-            check_grid_compatible(self.grid, rhs.grid, span.clone()).map(Arc::new)
+            check_grid_compatible(self.grid, rhs.grid, self.label(), rhs.label(), span.clone())
+                .map(Arc::new)
         };
 
         let raw_expr = op(self.expr.clone(), rhs.expr.clone());
@@ -213,6 +299,7 @@ impl Raster {
             label: None,
             error,
             materialized: None,
+            math_mode,
         }
     }
 
@@ -230,7 +317,12 @@ impl Raster {
     }
 
     pub fn compute_with(&self, exec_cfg: &ExecConfig) -> Result<Raster> {
-        self.compute_with_config(&BuildConfig::default(), exec_cfg)
+        self.compute_with_config(
+            &BuildConfig {
+                math_mode: self.math_mode,
+            },
+            exec_cfg,
+        )
     }
 
     pub fn compute_with_config(
@@ -238,16 +330,13 @@ impl Raster {
         build_cfg: &BuildConfig,
         exec_cfg: &ExecConfig,
     ) -> Result<Raster> {
-        if let Some(err) = &self.error {
-            return Err(PaloverdeError::Validation(ValidationReport {
-                errors: vec![(NodeId(0), (**err).clone())],
-            }));
-        }
-        if self.materialized.is_some() {
+        self.check_error()?;
+        if self.as_view().is_some() {
             return Ok(self.clone());
         }
-        if let ExprKind::BoundRaster(DataSource::External(backing)) = self.expr.kind() {
-            return Ok(Raster::from_buffer(backing.as_view().to_buffer()));
+        if let ExprKind::CompiledCall(call) = self.expr.kind() {
+            let buf = execute_compiled_call(call, exec_cfg)?;
+            return Ok(Raster::from_buffer(buf));
         }
 
         match eval_expr(&self.expr, build_cfg, exec_cfg)? {
@@ -274,19 +363,117 @@ impl Raster {
             label: None,
             error: self.error.clone(),
             materialized: None,
+            math_mode: self.math_mode,
         }
     }
+}
+
+struct BoundPlanInputs {
+    rasters: Vec<(String, Raster)>,
+    input_grid: Option<GridSpec>,
+}
+
+fn bind_plan_inputs(
+    plan: &CompiledPlan,
+    rasters: &HashMap<String, Raster>,
+) -> Result<BoundPlanInputs> {
+    let mut used = Vec::new();
+    let mut expected: Option<(GridSpec, String)> = None;
+
+    for role in &plan.plan.buffers {
+        let BufferRole::Input {
+            name,
+            grid: template,
+        } = role
+        else {
+            continue;
+        };
+        let raster = rasters.get(name).ok_or_else(|| {
+            PaloverdeError::Execution(format!(
+                "missing raster argument `{name}` for compiled plan"
+            ))
+        })?;
+        validate_plan_input(name, *template, raster, &mut expected)?;
+        used.push((name.clone(), raster.clone()));
+    }
+
+    Ok(BoundPlanInputs {
+        rasters: used,
+        input_grid: expected.map(|(grid, _)| grid),
+    })
+}
+
+fn validate_plan_input(
+    name: &str,
+    template: GridSpec,
+    raster: &Raster,
+    expected: &mut Option<(GridSpec, String)>,
+) -> Result<()> {
+    raster.check_error()?;
+    let GridMeta::Concrete(grid) = raster.grid else {
+        return Ok(());
+    };
+    let label = raster.label().unwrap_or(name).to_owned();
+
+    if !grid.matches_schema(&template) {
+        return Err(ValidationError::grid_mismatch(
+            template,
+            grid,
+            Some(name.to_owned()),
+            raster.label().map(str::to_owned),
+            None,
+        )
+        .into());
+    }
+
+    match expected {
+        Some((exp, exp_name)) if exp.shape != grid.shape => Err(ValidationError::grid_mismatch(
+            *exp,
+            grid,
+            Some(exp_name.clone()),
+            Some(label),
+            None,
+        )
+        .into()),
+        None => {
+            *expected = Some((grid, label));
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn plan_output_grid(plan: &CompiledPlan, input_grid: Option<GridSpec>) -> Result<GridSpec> {
+    let out_template = match &plan.plan.output {
+        OutputTarget::Raster(buf_id) => plan.plan.buffers[buf_id.0].grid(),
+        OutputTarget::Scalar { .. } => {
+            return Err(PaloverdeError::Execution(
+                "compiled plan produces a scalar, not a raster".to_string(),
+            ));
+        }
+    };
+    Ok(match input_grid {
+        Some(g) => GridSpec::new(out_template.layout, out_template.data_type, g.shape),
+        None => out_template,
+    })
 }
 
 fn check_grid_compatible(
     left: GridMeta,
     right: GridMeta,
+    left_name: Option<&str>,
+    right_name: Option<&str>,
     span: Option<SourceSpan>,
 ) -> Option<ValidationError> {
     let err_kind = match (left, right) {
         (GridMeta::Concrete(l), GridMeta::Concrete(r)) => {
             if l != r {
-                Some(ValidationErrorKind::GridMismatch { left: l, right: r })
+                Some(ValidationErrorKind::GridMismatch {
+                    left: l,
+                    right: r,
+                    left_name: left_name.map(str::to_owned),
+                    right_name: right_name.map(str::to_owned),
+                })
             } else {
                 None
             }
@@ -299,6 +486,8 @@ fn check_grid_compatible(
                 Some(ValidationErrorKind::DTypeMismatch {
                     left: l.data_type,
                     right: r.data_type,
+                    left_name: left_name.map(str::to_owned),
+                    right_name: right_name.map(str::to_owned),
                 })
             } else {
                 None
@@ -316,6 +505,8 @@ fn check_grid_compatible(
                 Some(ValidationErrorKind::DTypeMismatch {
                     left: ld,
                     right: rd,
+                    left_name: left_name.map(str::to_owned),
+                    right_name: right_name.map(str::to_owned),
                 })
             } else {
                 None
@@ -327,10 +518,12 @@ fn check_grid_compatible(
     Some(ValidationError { kind, span })
 }
 
+#[must_use = "lazy Scalar handles do nothing unless computed or read via item()"]
 #[derive(Debug, Clone)]
 pub struct Scalar {
     expr: Expr,
     data_type: DataType,
+    math_mode: MathMode,
 }
 
 impl Scalar {
@@ -338,6 +531,7 @@ impl Scalar {
         Self {
             expr: Expr::new(ExprKind::ConstF32(value)),
             data_type: DataType::F32,
+            math_mode: MathMode::Strict,
         }
     }
 
@@ -345,7 +539,16 @@ impl Scalar {
         Self {
             expr: Expr::new(ExprKind::Var(name.into())),
             data_type,
+            math_mode: MathMode::Strict,
         }
+    }
+
+    pub fn with_math_mode(self, math_mode: MathMode) -> Self {
+        Self { math_mode, ..self }
+    }
+
+    pub fn math_mode(&self) -> MathMode {
+        self.math_mode
     }
 
     pub fn dtype(&self) -> DataType {
@@ -356,8 +559,46 @@ impl Scalar {
         &self.expr
     }
 
+    /// Returns the immediate `f32` value if this scalar is already a materialized constant.
+    pub fn const_value(&self) -> Option<f32> {
+        match self.expr.kind() {
+            ExprKind::ConstF32(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn compute(&self) -> Result<Scalar> {
+        self.compute_with_config(
+            &BuildConfig {
+                math_mode: self.math_mode,
+            },
+            &ExecConfig::default(),
+        )
+    }
+
+    pub fn compute_with_config(
+        &self,
+        build_cfg: &BuildConfig,
+        exec_cfg: &ExecConfig,
+    ) -> Result<Scalar> {
+        if self.const_value().is_some() {
+            return Ok(self.clone());
+        }
+        match self.item_with_config(build_cfg, exec_cfg)? {
+            Some(v) => Ok(Scalar::constant(v).with_math_mode(build_cfg.math_mode)),
+            None => Err(PaloverdeError::Execution(
+                "cannot materialize NoData scalar".to_string(),
+            )),
+        }
+    }
+
     pub fn item(&self) -> Result<Option<f32>> {
-        self.item_with_config(&BuildConfig::default(), &ExecConfig::default())
+        self.item_with_config(
+            &BuildConfig {
+                math_mode: self.math_mode,
+            },
+            &ExecConfig::default(),
+        )
     }
 
     pub fn item_with_config(
@@ -386,6 +627,7 @@ impl Scalar {
         Scalar {
             expr,
             data_type: self.data_type,
+            math_mode: self.math_mode,
         }
     }
 
@@ -400,6 +642,7 @@ impl Scalar {
             label: None,
             error: raster.error.clone(),
             materialized: None,
+            math_mode: raster.math_mode,
         }
     }
 }
@@ -538,8 +781,35 @@ pub struct GridSchema {
     pub data_type: DataType,
 }
 
+fn execute_compiled_call(call: &CompiledCall, exec_cfg: &ExecConfig) -> Result<RasterBuffer> {
+    let mut materialized = Vec::with_capacity(call.rasters.len());
+    for (name, r) in &call.rasters {
+        let ready = if r.as_view().is_some() {
+            r.clone()
+        } else {
+            r.compute_with(exec_cfg)?
+        };
+        materialized.push((name.clone(), ready));
+    }
+
+    let mut rt_inputs: HashMap<String, RuntimeValue<'_>> =
+        HashMap::with_capacity(materialized.len() + call.scalars.len());
+    for (name, r) in &materialized {
+        let view = r.as_view().ok_or_else(|| {
+            PaloverdeError::Execution(format!(
+                "raster `{name}` could not be materialized into a readable buffer"
+            ))
+        })?;
+        rt_inputs.insert(name.clone(), RuntimeValue::Raster(view));
+    }
+    for (name, val) in &call.scalars {
+        rt_inputs.insert(name.clone(), RuntimeValue::ScalarF32(*val));
+    }
+
+    execute_compiled(&call.plan, &rt_inputs)?.into_raster()
+}
+
 fn eval_expr(expr: &Expr, build_cfg: &BuildConfig, exec_cfg: &ExecConfig) -> Result<EvalResult> {
-    let _ = exec_cfg;
     let (graph, bound_sources) = bind_with_sources(expr, &HashMap::new());
     graph.validate()?;
 
@@ -548,7 +818,18 @@ fn eval_expr(expr: &Expr, build_cfg: &BuildConfig, exec_cfg: &ExecConfig) -> Res
     let plan = lower(&opt.graph, math_mode)?;
     let compiled = compile_plan(&plan)?;
 
-    let inputs: HashMap<String, RuntimeValue<'_>> = bound_sources
+    let mut owned_sources: Vec<DataSource> = Vec::with_capacity(bound_sources.len());
+    for src in bound_sources {
+        match src {
+            BoundSource::Data(ds) => owned_sources.push(ds),
+            BoundSource::Compiled(call) => {
+                let buf = execute_compiled_call(&call, exec_cfg)?;
+                owned_sources.push(DataSource::Owned(Arc::new(buf)));
+            }
+        }
+    }
+
+    let inputs: HashMap<String, RuntimeValue<'_>> = owned_sources
         .iter()
         .enumerate()
         .map(|(i, src)| (format!("__src_{i}"), RuntimeValue::Raster(src.as_view())))
@@ -747,14 +1028,16 @@ mod tests {
         let buf = RasterBuffer::row_major_f32(2, 2, vec![1.0, 2.0, 3.0, 4.0])?;
         let r = Raster::from_backing(Arc::new(TestBacking(buf)));
         assert_eq!(r.shape(), Some((2, 2)));
-        assert!(!r.is_materialized());
+        assert!(r.is_materialized());
+        assert!(r.is_zero_copy());
         assert_eq!(r.as_view().unwrap().values, &[1.0, 2.0, 3.0, 4.0]);
 
         let materialized = r.compute()?;
         assert!(materialized.is_materialized());
+        assert!(materialized.is_zero_copy());
         assert_eq!(
-            materialized.as_buffer().unwrap().values,
-            vec![1.0, 2.0, 3.0, 4.0]
+            materialized.as_view().unwrap().values,
+            &[1.0, 2.0, 3.0, 4.0]
         );
 
         let s = Scalar::constant(3.0);
@@ -762,14 +1045,22 @@ mod tests {
 
         let out = (r * s).compute()?;
         assert!(out.is_materialized());
-        assert_eq!(out.as_buffer().unwrap().values, vec![3.0, 6.0, 9.0, 12.0]);
+        assert!(!out.is_zero_copy());
+        assert_eq!(
+            out.as_buffer().unwrap().as_f32_slice()?,
+            &[3.0, 6.0, 9.0, 12.0]
+        );
         Ok(())
     }
 
     #[test]
     fn custom_span_and_single_validation_prefix() {
-        let a = Raster::from_slice(&[0.0; 4], (2, 2)).unwrap();
-        let b = Raster::from_slice(&[0.0; 6], (3, 2)).unwrap();
+        let a = Raster::from_slice(&[0.0; 4], (2, 2))
+            .unwrap()
+            .with_name("dem");
+        let b = Raster::from_slice(&[0.0; 6], (3, 2))
+            .unwrap()
+            .with_name("bias");
 
         let bad = a.combine_with_span(
             &b,
@@ -777,7 +1068,8 @@ mod tests {
             Some(SourceSpan::new("pipeline.py".to_string(), 42, 0)),
         );
         let msg = bad.compute().unwrap_err().to_string();
-        assert!(msg.starts_with("validation failed with 1 error(s):"));
+        assert!(msg.starts_with("validation failed: grid mismatch between 'dem'"));
+        assert!(msg.contains("'bias'"));
         assert!(!msg.contains("validation failed: validation failed"));
         assert!(msg.contains("at pipeline.py:42)"));
     }

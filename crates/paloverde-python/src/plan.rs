@@ -1,27 +1,27 @@
 //! Compiled plan execution and low-level `compile()` entry point.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
-use paloverde::bind::bind_with_sources;
-use paloverde::compile::{CompiledPlan, compile_plan};
-use paloverde::config::{BuildConfig, ExecConfig};
+use paloverde::compiler::bind::bind_with_sources;
+use paloverde::compiler::compile::{CompiledPlan, compile_plan};
+use paloverde::compiler::execute::execute_compiled;
+use paloverde::compiler::lower::lower;
+use paloverde::compiler::optimize::{OptBudget, optimize};
 use paloverde::error::PaloverdeError;
-use paloverde::execute::execute_compiled;
 use paloverde::ir::ast::Expr;
-use paloverde::ir::physical::{BufferRole, OutputTarget};
+use paloverde::ir::physical::OutputTarget;
 use paloverde::ir::semantic::{
     DataType, GridSpec, Layout, MathMode, MetadataBinding, ScalarMetadata,
 };
-use paloverde::lower::lower;
-use paloverde::optimize::{OptBudget, optimize};
 use paloverde::raster::{RasterView, RuntimeValue};
 use paloverde::{Raster, Scalar};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 
-use crate::config::{PyMathMode, active_configs};
+use crate::config::PyMathMode;
 use crate::handles::{PyRaster, PyScalar};
 use crate::ir::PyExpr;
 use crate::numpy_io::{PyRasterOutput, c_contiguous_slice, view_to_numpy_parts};
@@ -96,7 +96,7 @@ fn borrow_numpy_views<'py>(
 #[gen_stub_pyclass]
 #[pyclass(name = "CompiledPlan", module = "paloverde._paloverde.ir")]
 pub struct PyCompiledPlan {
-    inner: CompiledPlan,
+    inner: Arc<CompiledPlan>,
 }
 
 #[gen_stub_pymethods]
@@ -141,67 +141,27 @@ impl PyCompiledPlan {
         view_to_numpy_parts(py, out_buf.as_view())
     }
 
-    /// Internal: executes the compiled plan against `Raster` handles and float scalars,
-    /// materializing any lazy input rasters first using the active config.
-    #[pyo3(signature = (rasters, scalars=None))]
-    fn _run_handles(
+    /// Internal: binds the compiled plan to `Raster` handles and float scalars,
+    /// returning a lazy `Raster` handle without executing yet.
+    #[pyo3(signature = (rasters, scalars=None, math_mode=PyMathMode::Strict))]
+    fn _bind_handles(
         &self,
-        py: Python<'_>,
         rasters: HashMap<String, PyRef<'_, PyRaster>>,
         scalars: Option<HashMap<String, f32>>,
+        math_mode: PyMathMode,
     ) -> PyResult<PyRaster> {
-        let scalars = scalars.unwrap_or_default();
-        let handles: Vec<(String, Raster)> = self
-            .inner
-            .plan
-            .buffers
-            .iter()
-            .filter_map(|role| match role {
-                BufferRole::Input { name, .. } => {
-                    rasters.get(name).map(|r| (name.clone(), r.inner.clone()))
-                }
-                _ => None,
-            })
+        let raster_map: HashMap<String, Raster> = rasters
+            .into_iter()
+            .map(|(k, v)| (k, v.inner.clone()))
             .collect();
-
-        let needs_compute = handles.iter().any(|(_, r)| r.as_view().is_none());
-        let (build_cfg, exec_cfg) = if needs_compute {
-            active_configs(py)?
-        } else {
-            (BuildConfig::default(), ExecConfig::default())
-        };
-
-        let inner = py
-            .detach(move || {
-                let mut materialized = Vec::with_capacity(handles.len());
-                for (name, r) in handles {
-                    let ready = if r.as_view().is_some() {
-                        r
-                    } else {
-                        r.compute_with_config(&build_cfg, &exec_cfg)?
-                    };
-                    materialized.push((name, ready));
-                }
-
-                let mut rt_inputs: HashMap<String, RuntimeValue<'_>> =
-                    HashMap::with_capacity(materialized.len() + scalars.len());
-                for (name, r) in &materialized {
-                    let view = r.as_view().ok_or_else(|| {
-                        PaloverdeError::Execution(format!(
-                            "raster `{name}` could not be materialized into a readable buffer"
-                        ))
-                    })?;
-                    rt_inputs.insert(name.clone(), RuntimeValue::Raster(view));
-                }
-                for (name, val) in &scalars {
-                    rt_inputs.insert(name.clone(), RuntimeValue::ScalarF32(*val));
-                }
-
-                let out_buf = execute_compiled(&self.inner, &rt_inputs)?.into_raster()?;
-                Ok::<Raster, PaloverdeError>(Raster::from_buffer(out_buf))
-            })
-            .map_err(to_py_err)?;
-
+        let scalar_vec: Vec<(String, f32)> = scalars.unwrap_or_default().into_iter().collect();
+        let inner = Raster::from_compiled_plan(
+            Arc::clone(&self.inner),
+            raster_map,
+            scalar_vec,
+            math_mode.into(),
+        )
+        .map_err(to_py_err)?;
         Ok(PyRaster { inner })
     }
 }
@@ -236,7 +196,9 @@ pub fn compile(
         .detach(|| compile_expr_to_plan(&expr, &bindings, mode, false))
         .map_err(to_py_err)?;
 
-    Ok(PyCompiledPlan { inner: compiled })
+    Ok(PyCompiledPlan {
+        inner: Arc::new(compiled),
+    })
 }
 
 /// Internal: construct a symbolic `Raster` matching `template`'s dtype and layout.
@@ -288,5 +250,7 @@ pub fn _compile_traced(
         .detach(|| compile_expr_to_plan(&expr, &bindings, mode, true))
         .map_err(to_py_err)?;
 
-    Ok(PyCompiledPlan { inner: compiled })
+    Ok(PyCompiledPlan {
+        inner: Arc::new(compiled),
+    })
 }

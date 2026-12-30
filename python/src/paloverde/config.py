@@ -12,22 +12,41 @@ from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from ._paloverde import MathMode
 
 __all__ = [
     "BuildConfig",
     "ExecConfig",
+    "MathModeLike",
     "config",
     "current_build_config",
     "current_exec_config",
     "exec_config",
 ]
 
+MathModeLike = MathMode | Literal["strict", "fast"]
+
 T = TypeVar("T")
 
 _DEFAULT_TILE_SIZE: tuple[int, int] = (64, 64)
+
+
+def _normalize_math_mode(value: object) -> MathMode:
+    if isinstance(value, MathMode):
+        return value
+    if isinstance(value, str):
+        if value == "strict":
+            return MathMode.Strict
+        if value == "fast":
+            return MathMode.Fast
+        raise ValueError(
+            f"invalid math_mode {value!r}; expected 'strict', 'fast', or a MathMode enum value"
+        )
+    raise TypeError(
+        f"math_mode must be 'strict', 'fast', or a MathMode enum value, got {value!r}"
+    )
 
 
 class _UnsetType:
@@ -51,10 +70,8 @@ class BuildConfig:
     math_mode: MathMode = MathMode.Strict
 
     def __post_init__(self) -> None:
-        if not isinstance(self.math_mode, MathMode):
-            raise TypeError(
-                f"math_mode must be a MathMode enum value, got {self.math_mode!r}"
-            )
+        normalized = _normalize_math_mode(self.math_mode)
+        object.__setattr__(self, "math_mode", normalized)
 
 
 @dataclass(frozen=True)
@@ -114,11 +131,15 @@ def _scoped(var: ContextVar[T], value: T) -> Generator[T, None, None]:
         var.reset(token)
 
 
-def config(*, math_mode: MathMode | None = None) -> AbstractContextManager[BuildConfig]:
+def config(
+    *, math_mode: MathModeLike | None = None
+) -> AbstractContextManager[BuildConfig]:
     """Temporarily override semantic build settings in the current context."""
     prev = current_build_config()
     nxt = BuildConfig(
-        math_mode=prev.math_mode if math_mode is None else math_mode,
+        math_mode=(
+            prev.math_mode if math_mode is None else _normalize_math_mode(math_mode)
+        ),
     )
     return _scoped(_build_config, nxt)
 

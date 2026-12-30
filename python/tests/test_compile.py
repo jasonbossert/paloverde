@@ -21,21 +21,32 @@ def test_compile_reuses_plan_across_shapes() -> None:
 
     dem1 = pv.from_numpy(np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32))
     bias1 = pv.from_numpy(np.array([[0.5, 1.0], [0.0, -1.0]], dtype=np.float32))
-    out1 = pipeline(dem1, bias1, 2.0)
+    lazy_out1 = pipeline(dem1, bias1, 2.0)
 
-    assert isinstance(out1, pv.Raster)
-    assert out1.is_materialized
-    assert out1.shape == (2, 2)
+    assert isinstance(lazy_out1, pv.Raster)
+    assert not lazy_out1.is_materialized
+    assert lazy_out1.shape == (2, 2)
     assert pipeline.cache_size == 1
     assert trace_calls == 1
+
+    out1 = lazy_out1.compute()
+    assert out1.is_materialized
+    assert out1.shape == (2, 2)
     np.testing.assert_allclose(
         out1.to_numpy(),
         np.array([[6.25, 25.0], [36.0, 49.0]], dtype=np.float32),
     )
 
+    # Lazy compiled output composes cleanly in downstream expressions.
+    composed = (lazy_out1 + 1.0).compute()
+    np.testing.assert_allclose(
+        composed.to_numpy(),
+        np.array([[7.25, 26.0], [37.0, 50.0]], dtype=np.float32),
+    )
+
     dem2 = pv.from_numpy(np.arange(15, dtype=np.float32).reshape(3, 5))
     bias2 = pv.from_numpy(np.ones((3, 5), dtype=np.float32))
-    out2 = pipeline(dem2, bias2, 3.0)
+    out2 = pipeline(dem2, bias2, 3.0).compute()
 
     assert out2.shape == (3, 5)
     assert pipeline.cache_size == 1
@@ -44,7 +55,7 @@ def test_compile_reuses_plan_across_shapes() -> None:
     np.testing.assert_allclose(out2.to_numpy(), expected2)
 
     # Scalar handle shares the same compiled signature as Python floats.
-    out3 = pipeline(dem1, bias1, pv.Scalar.constant(2.0))
+    out3 = pipeline(dem1, bias1, pv.Scalar.constant(2.0)).compute()
     assert pipeline.cache_size == 1
     np.testing.assert_allclose(out3.to_numpy(), out1.to_numpy())
 
@@ -89,7 +100,7 @@ def test_compile_runtime_shape_mismatch_raises() -> None:
     a = pv.from_numpy(np.ones((2, 2), dtype=np.float32))
     b = pv.from_numpy(np.ones((3, 2), dtype=np.float32))
 
-    with pytest.raises(ValueError, match="shape"):
+    with pytest.raises(pv.GridMismatchError, match="grid mismatch"):
         _ = add(a, b)
 
 
@@ -102,7 +113,9 @@ def test_compile_materializes_lazy_input_chain() -> None:
     lazy_input = (base + 1.0) * 2.0
     assert not lazy_input.is_materialized
 
-    out = square(lazy_input)
+    lazy_out = square(lazy_input)
+    assert not lazy_out.is_materialized
+    out = lazy_out.compute()
     assert out.is_materialized
     np.testing.assert_allclose(
         out.to_numpy(),
@@ -210,14 +223,25 @@ def test_compile_rejects_captured_raster_and_invalid_decorator_args() -> None:
         return x + captured
 
     x = pv.from_numpy(np.ones((2, 2), dtype=np.float32))
-    with pytest.raises(ValueError, match="cannot capture concrete Raster"):
+    with pytest.raises(pv.ExecutionError, match="cannot capture concrete Raster"):
         _ = uses_captured(x)
 
     with pytest.raises(TypeError, match="expected a callable"):
         _ = pv.compile(123)  # ty: ignore[no-matching-overload]
 
-    with pytest.raises(TypeError, match="math_mode must be a MathMode"):
-        _ = pv.compile(math_mode="fast")  # ty: ignore[invalid-argument-type]
+    # String literals "fast" / "strict" are accepted; unknown strings raise ValueError.
+    @pv.compile(math_mode="fast")
+    def fast_fn(r: pv.Raster) -> pv.Raster:
+        return r + 0.0
+
+    neg_zero = pv.from_numpy(np.array([[-0.0, 1.0]], dtype=np.float32))
+    assert np.signbit(fast_fn(neg_zero).to_numpy()[0, 0])
+
+    with pytest.raises(ValueError, match="invalid math_mode"):
+        _ = pv.compile(math_mode="turbo")  # ty: ignore[invalid-argument-type]
+
+    with pytest.raises(TypeError, match="math_mode"):
+        _ = pv.compile(math_mode=123)  # ty: ignore[invalid-argument-type]
 
 
 def test_compile_skips_unused_lazy_input() -> None:
@@ -227,10 +251,10 @@ def test_compile_skips_unused_lazy_input() -> None:
         return a * 2.0
 
     a = pv.from_numpy(np.array([[1.0, 2.0]], dtype=np.float32))
-    # Invalid lazy raster that would raise if materialized.
-    bad_lazy = a + pv.from_numpy(np.ones((3, 2), dtype=np.float32))
+    # Different-shape unused raster is ignored because `b` is not referenced in the plan.
+    unused = pv.from_numpy(np.ones((3, 2), dtype=np.float32)) * 2.0
 
-    out = only_first(a, bad_lazy)
+    out = only_first(a, unused)
     np.testing.assert_allclose(out.to_numpy(), [[2.0, 4.0]])
 
 

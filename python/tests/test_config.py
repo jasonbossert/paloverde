@@ -65,9 +65,19 @@ def test_exec_config_validation() -> None:
         with pv.exec_config(memory_limit=-1):
             pass
 
-    # Invalid types fail eagerly when entering the context manager.
+    # String literals "strict" / "fast" normalize to MathMode enum values.
+    with pv.config(math_mode="fast") as fast_str:
+        assert fast_str.math_mode == pv.MathMode.Fast
+    with pv.config(math_mode="strict") as strict_str:
+        assert strict_str.math_mode == pv.MathMode.Strict
+
+    # Invalid values/types fail eagerly when entering the context manager.
+    with pytest.raises(ValueError, match="invalid math_mode"):
+        with pv.config(math_mode="turbo"):  # ty: ignore[invalid-argument-type]
+            pass
+
     with pytest.raises(TypeError, match="math_mode"):
-        with pv.config(math_mode="fast"):  # ty: ignore[invalid-argument-type]
+        with pv.config(math_mode=123):  # ty: ignore[invalid-argument-type]
             pass
 
     with pytest.raises(TypeError, match="tile_size"):

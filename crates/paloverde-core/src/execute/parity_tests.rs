@@ -27,6 +27,7 @@ fn assert_all_ops_covered(kind: &ExprKind, scalar: &ScalarOp, raster_op: &Raster
         | ExprKind::Var(_)
         | ExprKind::Raster(_)
         | ExprKind::BoundRaster(_)
+        | ExprKind::CompiledCall(_)
         | ExprKind::Add(_, _)
         | ExprKind::Mul(_, _) => {}
     }

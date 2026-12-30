@@ -80,10 +80,10 @@ fn resolve_input_views<'a>(
             )));
         };
         let view = *view;
-        if view.grid.layout != grid.layout || view.grid.data_type != grid.data_type {
+        if !view.grid.matches_schema(grid) {
             return Err(PaloverdeError::Execution(format!(
-                "runtime layout/dtype mismatch for `{name}`: expected {:?}, got {:?}",
-                grid, view.grid
+                "runtime layout/dtype mismatch for `{name}`: expected {grid}, got {}",
+                view.grid
             )));
         }
         match runtime_shape {

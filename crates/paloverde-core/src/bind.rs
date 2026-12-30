@@ -2,13 +2,21 @@
 //! Preserves `Rc` DAG sharing and defers type/grid errors onto `Graph` for `validate()`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::{SourceSpan, ValidationError, ValidationErrorKind};
-use crate::ir::ast::{Expr, ExprKind};
+use crate::ir::ast::{CompiledCall, Expr, ExprKind};
 use crate::ir::semantic::{
     Graph, GraphNode, GridSpec, MetadataBinding, NodeId, RasterOp, ScalarOp,
 };
 use crate::raster::DataSource;
+
+/// Bound runtime input collected while lowering an `Expr` DAG.
+#[derive(Debug, Clone)]
+pub enum BoundSource {
+    Data(DataSource),
+    Compiled(Arc<CompiledCall>),
+}
 
 /// Binds an `Expr` DAG against named metadata bindings, producing a `Graph`
 /// with `root` set and any type/grid/binding issues recorded in `deferred_errors`.
@@ -21,7 +29,7 @@ pub fn bind(expr: &Expr, bindings: &HashMap<String, MetadataBinding>) -> Graph {
 pub fn bind_with_sources(
     expr: &Expr,
     bindings: &HashMap<String, MetadataBinding>,
-) -> (Graph, Vec<DataSource>) {
+) -> (Graph, Vec<BoundSource>) {
     let mut binder = Binder::from_bindings(bindings);
     let root = binder.bind_expr(expr);
     binder.graph.root = Some(root);
@@ -40,7 +48,7 @@ struct Binder<'a> {
     memo: HashMap<usize, NodeId>,
     symbolic_inputs: HashMap<String, NodeId>,
     bound_inputs: HashMap<usize, NodeId>,
-    bound_sources: Vec<DataSource>,
+    bound_sources: Vec<BoundSource>,
 }
 
 impl<'a> Binder<'a> {
@@ -68,6 +76,7 @@ impl<'a> Binder<'a> {
             ExprKind::Var(name) => self.bind_var(name),
             ExprKind::Raster(name) => self.bind_symbolic_raster(name),
             ExprKind::BoundRaster(data_source) => self.bind_bound_raster(data_source),
+            ExprKind::CompiledCall(call) => self.bind_compiled_call(call),
             ExprKind::Add(lhs, rhs) => self.bind_binop(BinOp::Add, lhs, rhs, expr.span()),
             ExprKind::Mul(lhs, rhs) => self.bind_binop(BinOp::Mul, lhs, rhs, expr.span()),
         };
@@ -113,7 +122,25 @@ impl<'a> Binder<'a> {
             grid: data_source.grid(),
         });
         self.bound_inputs.insert(key, id);
-        self.bound_sources.push(data_source.clone());
+        self.bound_sources
+            .push(BoundSource::Data(data_source.clone()));
+        id
+    }
+
+    fn bind_compiled_call(&mut self, call: &Arc<CompiledCall>) -> NodeId {
+        let key = Arc::as_ptr(call) as usize;
+        if let Some(&id) = self.bound_inputs.get(&key) {
+            return id;
+        }
+
+        let name = format!("__src_{}", self.bound_sources.len());
+        let id = self.graph.push_raster(RasterOp::Input {
+            name: name.clone(),
+            grid: call.grid,
+        });
+        self.bound_inputs.insert(key, id);
+        self.bound_sources
+            .push(BoundSource::Compiled(Arc::clone(call)));
         id
     }
 
@@ -174,6 +201,8 @@ impl<'a> Binder<'a> {
                             kind: ValidationErrorKind::GridMismatch {
                                 left: l_grid,
                                 right: r_grid,
+                                left_name: None,
+                                right_name: None,
                             },
                             span: span.cloned(),
                         },

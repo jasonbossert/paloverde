@@ -1,7 +1,8 @@
 //! Data-bound lazy `Raster` and `Scalar` Python handles.
 
 use numpy::PyArray2;
-use paloverde::error::SourceSpan;
+use paloverde::config::BuildConfig;
+use paloverde::error::{PaloverdeError as CoreError, SourceSpan};
 use paloverde::ir::ast::Expr;
 use paloverde::raster::RasterView;
 use paloverde::{Raster, Scalar};
@@ -13,7 +14,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 static SYS_GETFRAME: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
-use crate::config::active_configs;
+use crate::config::{PyMathMode, active_exec_config, active_math_mode};
 use crate::numpy_io::{PyRasterOutput, view_to_numpy_filled, view_to_numpy_parts};
 use crate::{dtype_name, extract_f32_non_bool, layout_name, to_py_err};
 
@@ -75,6 +76,7 @@ impl PyScalar {
         op: BinaryOp,
         reversed: bool,
     ) -> PyResult<Py<PyAny>> {
+        let mode = active_math_mode(py)?;
         let inner = if let Ok(s) = other.extract::<PyRef<'_, PyScalar>>() {
             if reversed {
                 op.apply(&s.inner, &self.inner)
@@ -89,7 +91,8 @@ impl PyScalar {
             }
         } else {
             return Ok(py.NotImplemented());
-        };
+        }
+        .with_math_mode(mode);
         Py::new(py, PyScalar { inner }).map(Py::into_any)
     }
 }
@@ -110,10 +113,44 @@ impl PyScalar {
         dtype_name(self.inner.dtype())
     }
 
-    /// Evaluate and return the scalar value using the active `config` / `exec_config`,
-    /// or `None` if all inputs are `NoData`.
+    fn __repr__(&self) -> String {
+        let dtype = dtype_name(self.inner.dtype());
+        match self.inner.const_value() {
+            Some(v) => format!("Scalar(value={v:?}, dtype='{dtype}')"),
+            None => format!("Scalar(dtype='{dtype}', lazy=True)"),
+        }
+    }
+
+    /// Evaluate and return a materialized constant `Scalar` using the captured
+    /// build-time `config` and active `exec_config`, releasing the GIL.
+    fn compute(&self, py: Python<'_>) -> PyResult<PyScalar> {
+        let build_cfg = BuildConfig {
+            math_mode: self.inner.math_mode(),
+        };
+        let exec_cfg = active_exec_config(py)?;
+        let inner = py
+            .detach(|| self.inner.compute_with_config(&build_cfg, &exec_cfg))
+            .map_err(to_py_err)?;
+        Ok(PyScalar { inner })
+    }
+
+    /// Evaluate and return the scalar value using the captured build-time
+    /// `config` and active `exec_config`, or `None` if all inputs are `NoData`.
     fn item(&self, py: Python<'_>) -> PyResult<Option<f32>> {
-        let (build_cfg, exec_cfg) = active_configs(py)?;
+        let build_cfg = BuildConfig {
+            math_mode: self.inner.math_mode(),
+        };
+        let exec_cfg = active_exec_config(py)?;
+        py.detach(|| self.inner.item_with_config(&build_cfg, &exec_cfg))
+            .map_err(to_py_err)
+    }
+
+    /// Internal: evaluate using an explicit `MathMode` override (used by `@pv.compile`).
+    fn _item_with_mode(&self, py: Python<'_>, math_mode: PyMathMode) -> PyResult<Option<f32>> {
+        let build_cfg = BuildConfig {
+            math_mode: math_mode.into(),
+        };
+        let exec_cfg = active_exec_config(py)?;
         py.detach(|| self.inner.item_with_config(&build_cfg, &exec_cfg))
             .map_err(to_py_err)
     }
@@ -190,24 +227,30 @@ impl PyRaster {
         op: BinaryOp,
         reversed: bool,
     ) -> PyResult<Py<PyAny>> {
+        let mode = active_math_mode(py)?;
         let inner = if !reversed && let Ok(r) = other.extract::<PyRef<'_, PyRaster>>() {
             self.inner
-                .combine_with_span(&r.inner, op.expr_fn(), py_caller_span(py))
+                .combine_with_span_and_mode(&r.inner, op.expr_fn(), py_caller_span(py), mode)
         } else if let Ok(s) = other.extract::<PyRef<'_, PyScalar>>() {
             if reversed {
-                op.apply(&s.inner, &self.inner)
+                op.apply(&s.inner, &self.inner).with_math_mode(mode)
             } else {
-                op.apply(&self.inner, &s.inner)
+                op.apply(&self.inner, &s.inner).with_math_mode(mode)
             }
         } else if let Some(v) = extract_f32_non_bool(other) {
             if reversed {
-                op.apply(v, &self.inner)
+                op.apply(v, &self.inner).with_math_mode(mode)
             } else {
-                op.apply(&self.inner, v)
+                op.apply(&self.inner, v).with_math_mode(mode)
             }
         } else {
             return Ok(py.NotImplemented());
         };
+
+        if let Some(err) = inner.error() {
+            return Err(to_py_err(err.clone().into()));
+        }
+
         Py::new(py, PyRaster { inner }).map(Py::into_any)
     }
 }
@@ -221,6 +264,16 @@ impl PyRaster {
     }
 
     #[getter]
+    fn rows(&self) -> Option<usize> {
+        self.inner.rows()
+    }
+
+    #[getter]
+    fn cols(&self) -> Option<usize> {
+        self.inner.cols()
+    }
+
+    #[getter]
     fn dtype(&self) -> &'static str {
         dtype_name(self.inner.dtype())
     }
@@ -230,11 +283,18 @@ impl PyRaster {
         layout_name(self.inner.layout())
     }
 
-    /// Whether this raster owns a materialized internal buffer (`False` for lazy
-    /// expressions and zero-copy external views).
+    /// Whether this raster holds concrete in-memory data (owned buffer or
+    /// zero-copy external view), vs. a lazy expression.
     #[getter]
     fn is_materialized(&self) -> bool {
         self.inner.is_materialized()
+    }
+
+    /// Whether this raster is backed by a zero-copy external buffer (e.g. a
+    /// read-only NumPy array) rather than an owned internal buffer.
+    #[getter]
+    fn is_zero_copy(&self) -> bool {
+        self.inner.is_zero_copy()
     }
 
     #[getter]
@@ -242,17 +302,58 @@ impl PyRaster {
         self.inner.label().map(str::to_owned)
     }
 
+    /// Return a new handle with the given diagnostic label attached.
+    fn label(&self, name: String) -> PyRaster {
+        PyRaster {
+            inner: self.inner.clone().with_name(name),
+        }
+    }
+
+    /// Alias for `label(name)`.
+    fn with_name(&self, name: String) -> PyRaster {
+        self.label(name)
+    }
+
+    fn __repr__(&self) -> String {
+        let mut parts = Vec::with_capacity(5);
+        if let Some(name) = self.inner.label() {
+            parts.push(format!("name={name:?}"));
+        }
+        if let Some(shape) = self.inner.shape() {
+            parts.push(format!("shape={shape:?}"));
+        } else {
+            parts.push("shape=symbolic".to_string());
+        }
+        parts.push(format!("dtype='{}'", dtype_name(self.inner.dtype())));
+        if let Some(view) = self.inner.as_view() {
+            parts.push("materialized=True".to_string());
+            if view.valid.is_some() {
+                parts.push(format!(
+                    "valid={}/{}",
+                    view.valid_count(),
+                    view.values.len()
+                ));
+            }
+        } else {
+            parts.push("lazy=True".to_string());
+        }
+        format!("Raster({})", parts.join(", "))
+    }
+
     /// Validate metadata compatibility across all reachable nodes in the DAG.
     fn validate(&self) -> PyResult<()> {
         self.inner
             .validate()
-            .map_err(|report| PyValueError::new_err(report.to_string()))
+            .map_err(|report| to_py_err(CoreError::Validation(report)))
     }
 
-    /// Compile and execute this lazy raster using the active `config` / `exec_config`,
-    /// releasing the GIL during computation.
+    /// Compile and execute this lazy raster using the captured build-time `config`
+    /// and active `exec_config`, releasing the GIL during computation.
     fn compute(&self, py: Python<'_>) -> PyResult<PyRaster> {
-        let (build_cfg, exec_cfg) = active_configs(py)?;
+        let build_cfg = BuildConfig {
+            math_mode: self.inner.math_mode(),
+        };
+        let exec_cfg = active_exec_config(py)?;
         let inner = py
             .detach(|| self.inner.compute_with_config(&build_cfg, &exec_cfg))
             .map_err(to_py_err)?;
@@ -281,6 +382,10 @@ impl PyRaster {
 
     /// Return a `numpy.ma.MaskedArray`, inverting `valid_mask` to NumPy's
     /// `True = masked` convention. Computes first if lazy.
+    #[gen_stub(override_return_type(
+        type_repr = "numpy.ma.MaskedArray[typing.Any, numpy.dtype[numpy.float32]]",
+        imports = ("numpy", "typing")
+    ))]
     fn to_masked_array(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let (values, valid_mask) = self.to_numpy_parts(py)?;
         let np = py.import("numpy")?;
@@ -298,22 +403,54 @@ impl PyRaster {
     const __array_ufunc__: Option<()> = None;
 
     #[gen_stub(override_return_type(type_repr = "Raster"))]
-    fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    fn __add__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "Raster | Scalar | builtins.float | numpy.number[typing.Any]",
+            imports = ("builtins", "numpy", "typing")
+        ))]
+        rhs: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
         self.binary_op(py, rhs, BinaryOp::Add, false)
     }
 
     #[gen_stub(override_return_type(type_repr = "Raster"))]
-    fn __radd__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    fn __radd__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "Scalar | builtins.float | numpy.number[typing.Any]",
+            imports = ("builtins", "numpy", "typing")
+        ))]
+        lhs: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
         self.binary_op(py, lhs, BinaryOp::Add, true)
     }
 
     #[gen_stub(override_return_type(type_repr = "Raster"))]
-    fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    fn __mul__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "Raster | Scalar | builtins.float | numpy.number[typing.Any]",
+            imports = ("builtins", "numpy", "typing")
+        ))]
+        rhs: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
         self.binary_op(py, rhs, BinaryOp::Mul, false)
     }
 
     #[gen_stub(override_return_type(type_repr = "Raster"))]
-    fn __rmul__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    fn __rmul__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "Scalar | builtins.float | numpy.number[typing.Any]",
+            imports = ("builtins", "numpy", "typing")
+        ))]
+        lhs: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
         self.binary_op(py, lhs, BinaryOp::Mul, true)
     }
 
@@ -326,17 +463,25 @@ impl PyRaster {
     #[pyo3(signature = (dtype=None, copy=None))]
     fn __array__(
         &self,
+        py: Python<'_>,
         dtype: Option<&Bound<'_, PyAny>>,
         copy: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let _ = (dtype, copy);
-        if self.inner.as_view().is_none() {
+        let Some(view) = self.inner.as_view() else {
             return Err(PyTypeError::new_err(
                 "Cannot implicitly convert lazy Raster to NumPy; call .compute() or .to_numpy()",
             ));
+        };
+        let arr = view_to_numpy_filled(py, view, f32::NAN)?;
+        if dtype.is_none() && copy.is_none() {
+            return Ok(arr.into_any());
         }
-        Err(PyTypeError::new_err(
-            "Use .to_numpy() or .to_numpy_parts() to convert a Raster to NumPy",
-        ))
+        let np = py.import("numpy")?;
+        let kwargs = pyo3::types::PyDict::new(py);
+        if let Some(dt) = dtype {
+            kwargs.set_item("dtype", dt)?;
+        }
+        let converted = np.call_method("asarray", (arr,), Some(&kwargs))?;
+        Ok(converted.unbind())
     }
 }
